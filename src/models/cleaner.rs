@@ -6,7 +6,7 @@ use candle::quantized::gguf_file;
 use candle::{Device, Tensor};
 use candle_transformers::generation::{LogitsProcessor, Sampling};
 use candle_transformers::models::quantized_qwen3::ModelWeights as Qwen3;
-use tokenizers::Tokenizer;
+use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 
 use super::config::{CLEANER_MODEL_FILENAME, CLEANER_MODEL_NAME, CLEANER_TOKENIZER_FILENAME};
 use super::vocabulary::Vocabulary;
@@ -36,7 +36,7 @@ impl S1Cleaner {
         })?;
         let model = Qwen3::from_gguf(content, &mut model_file, &device)
             .with_context(|| format!("could not load cleaner model at {}", model_path.display()))?;
-        let tokenizer = Tokenizer::from_file(&tokenizer_path)
+        let tokenizer = tokenizers::from_file(&tokenizer_path)
             .map_err(anyhow::Error::msg)
             .with_context(|| {
                 format!(
@@ -79,11 +79,15 @@ impl S1Cleaner {
         let prompt = format!(
             "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n{CONTROL_LINE}{vocabulary}\n{transcript}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         );
-        let encoding = self
+        let encodings = self
             .tokenizer
-            .encode(prompt, true)
+            .encode(prompt, &EncodeOptions::default())
+            .wait()
             .map_err(anyhow::Error::msg)?;
-        let prompt_tokens = encoding.get_ids();
+        let prompt_tokens = encodings
+            .first()
+            .ok_or_else(|| anyhow!("the cleaner prompt could not be tokenized"))?
+            .ids();
         if prompt_tokens.len() > MAX_PROMPT_TOKENS {
             bail!("The recording is too long to clean in one pass.");
         }
@@ -93,10 +97,9 @@ impl S1Cleaner {
         let mut logits_processor = LogitsProcessor::from_sampling(0, Sampling::ArgMax);
         let mut next_token = logits_processor.sample(&logits)?;
         let mut generated = Vec::with_capacity(256);
-        let eos_token = *self
+        let eos_token = self
             .tokenizer
-            .get_vocab(true)
-            .get("<|im_end|>")
+            .token_to_id("<|im_end|>")
             .ok_or_else(|| anyhow!("cleaner tokenizer is missing its end token"))?;
 
         for index in 0..MAX_OUTPUT_TOKENS {
@@ -113,7 +116,7 @@ impl S1Cleaner {
         }
 
         self.tokenizer
-            .decode(&generated, true)
+            .decode(&generated, &DecodeOptions::default())
             .map_err(anyhow::Error::msg)
     }
 }
