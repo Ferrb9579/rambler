@@ -1,11 +1,17 @@
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use reqwest::StatusCode;
+use reqwest::blocking::{Client, Response};
+use reqwest::header::{CONTENT_RANGE, RANGE};
 
 use rambler::models::ASR_MODEL_NAME;
+
+const DOWNLOAD_ATTEMPTS: u32 = 5;
 
 const QWEN_REPOSITORY: &str = "Qwen/Qwen3-ASR-0.6B";
 const CLEANER_GGUF_REPOSITORY: &str = "superwhisper/s1-mini-GGUF";
@@ -110,7 +116,7 @@ fn manifest() -> Result<Vec<DownloadFile>> {
 
 fn download_missing(events: &mpsc::Sender<DownloadEvent>) -> Result<()> {
     let files = manifest()?;
-    let client = reqwest::blocking::Client::builder()
+    let client = Client::builder()
         .user_agent(format!("rambler/{}", env!("CARGO_PKG_VERSION")))
         .build()?;
 
@@ -126,23 +132,123 @@ fn download_missing(events: &mpsc::Sender<DownloadEvent>) -> Result<()> {
             "https://huggingface.co/{}/resolve/main/{}",
             file.repository, file.source_name
         );
-        let mut response = client
-            .get(url)
-            .send()
-            .with_context(|| format!("could not download {}", file.source_name))?
-            .error_for_status()
-            .with_context(|| format!("download failed for {}", file.source_name))?;
-        let temporary = file.destination.with_extension("rambler-download");
-        let mut output = File::create(&temporary)?;
-        if let Err(error) = io::copy(&mut response, &mut output) {
-            let _ = fs::remove_file(&temporary);
-            return Err(error.into());
-        }
-        fs::rename(&temporary, &file.destination)?;
+        download(&client, &url, &file.destination)
+            .with_context(|| format!("could not download {}", file.source_name))?;
     }
 
     let _ = events.send(DownloadEvent::Complete);
     Ok(())
+}
+
+/// Downloads to a temporary file and renames it once complete. An interrupted
+/// transfer continues where it stopped, also after a restart.
+fn download(client: &Client, url: &str, destination: &Path) -> Result<()> {
+    let mut name = destination.file_name().unwrap_or_default().to_owned();
+    name.push(".rambler-download");
+    let temporary = destination.with_file_name(name);
+
+    let mut attempt = 1;
+    loop {
+        match download_rest(client, url, &temporary) {
+            Ok(()) => break,
+            Err(error) if attempt < DOWNLOAD_ATTEMPTS && is_transient(&error) => {
+                eprintln!("download attempt {attempt} failed, retrying: {error:#}");
+                std::thread::sleep(Duration::from_secs(1 << attempt));
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    fs::rename(&temporary, destination)?;
+    Ok(())
+}
+
+fn download_rest(client: &Client, url: &str, temporary: &Path) -> Result<()> {
+    let existing = temporary.metadata().map_or(0, |metadata| metadata.len());
+    let mut request = client.get(url);
+    if existing > 0 {
+        request = request.header(RANGE, format!("bytes={existing}-"));
+    }
+    let response = request.send()?;
+
+    if existing > 0 && response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+        // Either every byte already arrived, or the file changed upstream.
+        if total_length(&response) == Some(existing) {
+            return Ok(());
+        }
+        fs::remove_file(temporary)?;
+        return download_rest(client, url, temporary);
+    }
+    let mut response = response.error_for_status()?;
+    let resumed = response.status() == StatusCode::PARTIAL_CONTENT;
+    let (offset, expected) = if resumed {
+        (existing, total_length(&response))
+    } else {
+        (0, response.content_length())
+    };
+    let mut output = if resumed {
+        File::options().append(true).open(temporary)?
+    } else {
+        File::create(temporary)?
+    };
+    let received = copy(&mut response, &mut output)?;
+    output.sync_all()?;
+    if let Some(expected) = expected
+        && offset + received != expected
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("received {} of {expected} bytes", offset + received),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// `io::copy`, but with a buffer suited to files of several gigabytes.
+fn copy(input: &mut impl Read, output: &mut impl Write) -> io::Result<u64> {
+    let mut buffer = vec![0; 1 << 20];
+    let mut total = 0;
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) => return Ok(total),
+            Ok(count) => {
+                output.write_all(&buffer[..count])?;
+                total += count as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// The complete size from `Content-Range: bytes 5-9/10` or `bytes */10`.
+fn total_length(response: &Response) -> Option<u64> {
+    let range = response.headers().get(CONTENT_RANGE)?.to_str().ok()?;
+    range.rsplit_once('/')?.1.parse().ok()
+}
+
+/// Network trouble and busy servers are worth retrying. A missing file or a
+/// full disk is not.
+fn is_transient(error: &anyhow::Error) -> bool {
+    if let Some(error) = error.downcast_ref::<reqwest::Error>() {
+        return error.status().is_none_or(|status| {
+            status.is_server_error()
+                || status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::REQUEST_TIMEOUT
+        });
+    }
+    error.downcast_ref::<io::Error>().is_some_and(|error| {
+        // reqwest reports a failed body read as `Other`.
+        matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::Other
+        )
+    })
 }
 
 fn valid_file(path: &Path) -> bool {
@@ -151,7 +257,78 @@ fn valid_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
     use super::*;
+
+    const BODY: &[u8] = b"0123456789";
+
+    /// Serves `BODY`, honoring ranges, but drops the first connection halfway.
+    fn flaky_server() -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut ranges = Vec::new();
+            for connection in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut start = 0;
+                let mut range = String::new();
+                for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+                    let line = line.unwrap().to_ascii_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("range: bytes=") {
+                        range = value.to_owned();
+                        start = value.trim_end_matches('-').parse().unwrap();
+                    }
+                }
+                ranges.push(range);
+                let status = if start == 0 {
+                    "200 OK".to_owned()
+                } else {
+                    format!("206 Partial Content\r\nContent-Range: bytes {start}-9/10")
+                };
+                let length = BODY.len() - start;
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let end = if connection == 0 { 4 } else { BODY.len() };
+                stream.write_all(&BODY[start..end]).unwrap();
+            }
+            ranges
+        });
+        (url, server)
+    }
+
+    #[test]
+    fn interrupted_download_resumes_where_it_stopped() {
+        let directory =
+            std::env::temp_dir().join(format!("rambler-download-test-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let destination = directory.join("model.bin");
+        let (url, server) = flaky_server();
+        let client = Client::builder().no_proxy().build().unwrap();
+
+        download(&client, &url, &destination).unwrap();
+
+        assert_eq!(fs::read(&destination).unwrap(), BODY);
+        assert_eq!(server.join().unwrap(), ["", "4-"]);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    #[ignore = "downloads about 2.4 GB of model files into assets/models"]
+    fn downloads_the_real_models() {
+        match start().into_iter().last() {
+            Some(DownloadEvent::Complete) => assert!(status().unwrap().installed()),
+            other => panic!("download did not complete: {other:?}"),
+        }
+    }
 
     #[test]
     fn current_model_has_a_complete_download_manifest() {
