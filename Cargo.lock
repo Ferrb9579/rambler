@@ -5075,6 +5075,7 @@ dependencies = [
  "serde_json",
  "tokenizers 1.0.0",
  "tokio",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

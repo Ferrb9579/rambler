@@ -9,15 +9,16 @@ const HOLD_THRESHOLD: Duration = Duration::from_millis(250);
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
 
 pub(crate) fn start(commands: mpsc::Sender<RecordingCommand>, control: ShortcutControl) {
-    #[cfg(target_os = "linux")]
     std::thread::Builder::new()
         .name("ctrl-shortcut".to_string())
-        .spawn(move || linux::listen(commands, control))
+        .spawn(move || platform::listen(commands, control))
         .expect("failed to start Ctrl shortcut listener");
-
-    #[cfg(not(target_os = "linux"))]
-    let _ = (commands, control);
 }
+
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(not(target_os = "linux"))]
+use polling as platform;
 
 #[derive(Clone, Copy)]
 enum Input {
@@ -98,75 +99,287 @@ impl Gesture {
     }
 }
 
+impl Gesture {
+    /// Forgets the gesture, stopping a recording it had started.
+    fn cancel(&mut self) -> Option<RecordingCommand> {
+        let action = self.hold_started.then_some(RecordingCommand::StopHold);
+        *self = Self::default();
+        action
+    }
+}
+
+/// Reads evdev devices, which works under both X11 and Wayland.
 #[cfg(target_os = "linux")]
 mod linux {
-    use evdev::{Device, EventSummary, KeyCode, enumerate};
+    use std::collections::HashSet;
+    use std::io;
+    use std::path::PathBuf;
+
+    use evdev::{Device, EventSummary, KeyCode};
 
     use super::*;
 
-    pub(super) fn listen(commands: mpsc::Sender<RecordingCommand>, control: ShortcutControl) {
-        let mut keyboards: Vec<Device> = enumerate()
-            .filter_map(|(_, device)| {
-                let keys = device.supported_keys()?;
-                (keys.contains(KeyCode::KEY_LEFTCTRL) || keys.contains(KeyCode::KEY_RIGHTCTRL))
-                    .then_some(device)
-            })
-            .collect();
+    const SCAN_INTERVAL: Duration = Duration::from_secs(3);
 
-        if keyboards.is_empty() {
-            eprintln!("Ctrl shortcut unavailable: Rambler cannot read any keyboard in /dev/input.");
-            return;
-        }
+    /// The connected keyboards. Rescanning picks up keyboards that are plugged
+    /// in, wake up, or become readable while Rambler is running.
+    #[derive(Default)]
+    struct Keyboards {
+        devices: Vec<(PathBuf, Device)>,
+        other_devices: HashSet<PathBuf>,
+    }
 
-        for keyboard in &keyboards {
-            if let Err(error) = keyboard.set_nonblocking(true) {
-                eprintln!("Ctrl shortcut could not configure a keyboard: {error}");
+    impl Keyboards {
+        fn scan(&mut self) {
+            let present: HashSet<PathBuf> = std::fs::read_dir("/dev/input")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("event"))
+                .map(|entry| entry.path())
+                .collect();
+            self.other_devices.retain(|path| present.contains(path));
+
+            for path in present {
+                if self.other_devices.contains(&path)
+                    || self.devices.iter().any(|(known, _)| *known == path)
+                {
+                    continue;
+                }
+                // Unreadable devices are tried again on the next scan.
+                let Ok(device) = Device::open(&path) else {
+                    continue;
+                };
+                let has_ctrl = device.supported_keys().is_some_and(|keys| {
+                    keys.contains(KeyCode::KEY_LEFTCTRL) || keys.contains(KeyCode::KEY_RIGHTCTRL)
+                });
+                if !has_ctrl {
+                    self.other_devices.insert(path);
+                } else if let Err(error) = device.set_nonblocking(true) {
+                    eprintln!("Ctrl shortcut could not configure a keyboard: {error}");
+                } else {
+                    self.devices.push((path, device));
+                }
             }
         }
 
+        /// Passes on key events. Returns whether a keyboard was disconnected.
+        fn read(&mut self, mut on_input: impl FnMut(Input)) -> bool {
+            let connected = self.devices.len();
+            self.devices
+                .retain_mut(|(_, device)| match device.fetch_events() {
+                    Ok(events) => {
+                        events.filter_map(input).for_each(&mut on_input);
+                        true
+                    }
+                    Err(error) => matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ),
+                });
+            self.devices.len() < connected
+        }
+    }
+
+    fn input(event: evdev::InputEvent) -> Option<Input> {
+        let EventSummary::Key(_, key, value) = event.destructure() else {
+            return None;
+        };
+        let is_ctrl = matches!(key, KeyCode::KEY_LEFTCTRL | KeyCode::KEY_RIGHTCTRL);
+        match (is_ctrl, value) {
+            (true, 1) => Some(Input::CtrlPressed),
+            (true, 0) => Some(Input::CtrlReleased),
+            (false, 1) => Some(Input::OtherKeyPressed),
+            _ => None,
+        }
+    }
+
+    pub(super) fn listen(commands: mpsc::Sender<RecordingCommand>, control: ShortcutControl) {
+        let send = |action: Option<RecordingCommand>| {
+            if let Some(action) = action {
+                let _ = commands.send(action);
+            }
+        };
+        let mut keyboards = Keyboards::default();
+        let mut gesture = Gesture::default();
+        let mut next_scan = Instant::now();
+        let mut warned = false;
+        loop {
+            if Instant::now() >= next_scan {
+                keyboards.scan();
+                next_scan = Instant::now() + SCAN_INTERVAL;
+                if keyboards.devices.is_empty() && !warned {
+                    warned = true;
+                    eprintln!(
+                        "Ctrl shortcut unavailable: Rambler cannot read any keyboard in /dev/input."
+                    );
+                }
+            }
+            // Also read while disabled, so old events are not replayed later.
+            let enabled = control.is_enabled();
+            let disconnected = keyboards.read(|input| {
+                if enabled {
+                    send(gesture.update(input, Instant::now()));
+                }
+            });
+            if disconnected || !enabled {
+                // A missing keyboard never reports that Ctrl was released.
+                send(gesture.cancel());
+            } else {
+                send(gesture.update(Input::Tick, Instant::now()));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+}
+
+/// Watches the state of the keyboard on Windows and macOS. Unlike a keyboard
+/// hook, this cannot delay or swallow anyone's typing.
+#[cfg(not(target_os = "linux"))]
+mod polling {
+    use super::*;
+
+    /// One look at the keyboard.
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct Keys {
+        pub(super) ctrl: bool,
+        /// A key other than Ctrl is part of a shortcut or was just pressed.
+        pub(super) other: bool,
+    }
+
+    pub(super) fn listen(commands: mpsc::Sender<RecordingCommand>, control: ShortcutControl) {
+        let mut keyboard = keyboard::Keyboard::default();
         let mut gesture = Gesture::default();
         loop {
-            if !control.is_enabled() {
-                if gesture.hold_started {
-                    let _ = commands.send(RecordingCommand::StopHold);
-                }
-                gesture = Gesture::default();
-                std::thread::sleep(POLL_INTERVAL);
-                continue;
-            }
-            for keyboard in &mut keyboards {
-                match keyboard.fetch_events() {
-                    Ok(events) => {
-                        for event in events {
-                            let EventSummary::Key(_, key, value) = event.destructure() else {
-                                continue;
-                            };
-
-                            let is_ctrl =
-                                matches!(key, KeyCode::KEY_LEFTCTRL | KeyCode::KEY_RIGHTCTRL);
-                            let input = match (is_ctrl, value) {
-                                (true, 1) => Some(Input::CtrlPressed),
-                                (true, 0) => Some(Input::CtrlReleased),
-                                (false, 1) => Some(Input::OtherKeyPressed),
-                                _ => None,
-                            };
-
-                            if let Some(action) =
-                                input.and_then(|input| gesture.update(input, Instant::now()))
-                            {
-                                let _ = commands.send(action);
-                            }
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(error) => eprintln!("Ctrl shortcut keyboard read failed: {error}"),
-                }
-            }
-
-            if let Some(action) = gesture.update(Input::Tick, Instant::now()) {
+            let action = if control.is_enabled() {
+                step(&mut gesture, keyboard.read(), Instant::now())
+            } else {
+                gesture.cancel()
+            };
+            if let Some(action) = action {
                 let _ = commands.send(action);
             }
             std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    pub(super) fn step(
+        gesture: &mut Gesture,
+        keys: Keys,
+        now: Instant,
+    ) -> Option<RecordingCommand> {
+        if keys.ctrl != gesture.ctrl_down {
+            let input = if keys.ctrl {
+                Input::CtrlPressed
+            } else {
+                Input::CtrlReleased
+            };
+            // Pressing Ctrl never starts anything by itself.
+            if let Some(action) = gesture.update(input, now) {
+                return Some(action);
+            }
+        }
+        let input = if keys.other {
+            Input::OtherKeyPressed
+        } else {
+            Input::Tick
+        };
+        gesture.update(input, now)
+    }
+
+    #[cfg(windows)]
+    pub(super) mod keyboard {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RWIN,
+            VK_SHIFT,
+        };
+
+        use super::Keys;
+
+        /// The codes below this one are mouse buttons.
+        const FIRST_KEY: u16 = 0x08;
+
+        pub(in super::super) struct Keyboard {
+            ctrl: bool,
+            down: [bool; 0xFF],
+        }
+
+        impl Default for Keyboard {
+            fn default() -> Self {
+                Self {
+                    ctrl: false,
+                    down: [false; 0xFF],
+                }
+            }
+        }
+
+        impl Keyboard {
+            pub(in super::super) fn read(&mut self) -> Keys {
+                let was_ctrl = std::mem::replace(&mut self.ctrl, is_down(VK_CONTROL));
+                if !self.ctrl {
+                    return Keys::default();
+                }
+                // AltGr reports Ctrl and Alt together, so held modifiers count.
+                let mut other = [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+                    .into_iter()
+                    .any(is_down);
+                // Some input methods report a key as held forever. Count only
+                // keys that went down after Ctrl did.
+                for key in FIRST_KEY..self.down.len() as u16 {
+                    if matches!(key, VK_CONTROL | VK_LCONTROL | VK_RCONTROL) {
+                        continue;
+                    }
+                    let down = is_down(key);
+                    let was_down = std::mem::replace(&mut self.down[usize::from(key)], down);
+                    other |= was_ctrl && down && !was_down;
+                }
+                Keys { ctrl: true, other }
+            }
+        }
+
+        fn is_down(key: u16) -> bool {
+            // SAFETY: takes any key code and only reads keyboard state.
+            unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) mod keyboard {
+        use super::Keys;
+
+        const HID_SYSTEM_STATE: i32 = 1;
+        const KEY_DOWN: u32 = 10;
+        const SHIFT: u64 = 0x2_0000;
+        const CONTROL: u64 = 0x4_0000;
+        const OPTION: u64 = 0x8_0000;
+        const COMMAND: u64 = 0x10_0000;
+
+        #[link(name = "ApplicationServices", kind = "framework")]
+        unsafe extern "C" {
+            safe fn CGEventSourceFlagsState(state: i32) -> u64;
+            safe fn CGEventSourceCounterForEventType(state: i32, event_type: u32) -> u32;
+        }
+
+        /// Reads only the modifier keys and how many keys were pressed, never
+        /// which ones, so macOS asks for no keyboard permission.
+        #[derive(Default)]
+        pub(in super::super) struct Keyboard {
+            ctrl: bool,
+            presses: u32,
+        }
+
+        impl Keyboard {
+            pub(in super::super) fn read(&mut self) -> Keys {
+                let flags = CGEventSourceFlagsState(HID_SYSTEM_STATE);
+                let presses = CGEventSourceCounterForEventType(HID_SYSTEM_STATE, KEY_DOWN);
+                let was_ctrl = std::mem::replace(&mut self.ctrl, flags & CONTROL != 0);
+                let pressed = std::mem::replace(&mut self.presses, presses) != presses;
+                Keys {
+                    ctrl: self.ctrl,
+                    other: self.ctrl
+                        && (flags & (SHIFT | OPTION | COMMAND) != 0 || (was_ctrl && pressed)),
+                }
+            }
         }
     }
 }
@@ -265,5 +478,94 @@ mod tests {
             gesture.update(Input::CtrlReleased, start + Duration::from_millis(220)),
             None
         );
+    }
+
+    #[test]
+    fn cancelling_stops_a_recording_only_if_one_started() {
+        let mut gesture = Gesture::default();
+        assert_eq!(gesture.cancel(), None);
+        gesture.hold_started = true;
+        assert_eq!(gesture.cancel(), Some(RecordingCommand::StopHold));
+        assert_eq!(gesture.cancel(), None);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    mod polling {
+        use super::super::polling::{Keys, keyboard::Keyboard, step};
+        use super::*;
+
+        const NONE: Keys = Keys {
+            ctrl: false,
+            other: false,
+        };
+        const CTRL: Keys = Keys {
+            ctrl: true,
+            other: false,
+        };
+        const CHORD: Keys = Keys {
+            ctrl: true,
+            other: true,
+        };
+
+        /// Feeds one snapshot every 10 ms and collects the commands.
+        fn play(timeline: &[(Keys, u64)]) -> Vec<RecordingCommand> {
+            let mut now = Instant::now();
+            let mut gesture = Gesture::default();
+            let mut commands = Vec::new();
+            for &(keys, milliseconds) in timeline {
+                for _ in 0..milliseconds / 10 {
+                    commands.extend(step(&mut gesture, keys, now));
+                    now += Duration::from_millis(10);
+                }
+            }
+            commands
+        }
+
+        #[test]
+        fn tap_then_hold_records_until_release() {
+            assert_eq!(
+                play(&[(NONE, 50), (CTRL, 60), (NONE, 100), (CTRL, 900), (NONE, 50)]),
+                [RecordingCommand::StartHold, RecordingCommand::StopHold]
+            );
+        }
+
+        #[test]
+        fn shortcuts_and_single_holds_do_nothing() {
+            assert_eq!(play(&[(CTRL, 900), (NONE, 50)]), []);
+            assert_eq!(
+                play(&[
+                    (CTRL, 60),
+                    (NONE, 100),
+                    (CTRL, 50),
+                    (CHORD, 50),
+                    (CTRL, 900),
+                    (NONE, 50)
+                ]),
+                []
+            );
+        }
+
+        #[test]
+        fn another_key_during_a_hold_stops_once() {
+            assert_eq!(
+                play(&[
+                    (CTRL, 60),
+                    (NONE, 100),
+                    (CTRL, 400),
+                    (CHORD, 100),
+                    (CTRL, 400),
+                    (NONE, 50)
+                ]),
+                [RecordingCommand::StartHold, RecordingCommand::StopHold]
+            );
+        }
+
+        #[test]
+        fn the_keyboard_can_be_read() {
+            let mut keyboard = Keyboard::default();
+            for _ in 0..100 {
+                keyboard.read();
+            }
+        }
     }
 }

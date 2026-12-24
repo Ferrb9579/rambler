@@ -39,6 +39,9 @@ qwen-asr = { path = "vendor/qwen-asr", default-features = false, features = ["bl
 incular = { version = "0.1.6", optional = true, default-features = false, features = ["gl"] }
 evdev = "0.13"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+
 [profile.dev]
 incremental = false
 
