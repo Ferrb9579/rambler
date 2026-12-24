@@ -521,6 +521,46 @@ mod tests {
             commands
         }
 
+        /// Drives the running listener with key events that go through Windows.
+        #[cfg(windows)]
+        #[test]
+        #[ignore = "presses Ctrl and F24 on the real desktop for about two seconds"]
+        fn real_key_presses_reach_the_listener() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                KEYEVENTF_KEYUP, VK_F24, VK_LCONTROL, keybd_event,
+            };
+            let key = |key: u16, down: bool, then_wait: u64| {
+                let flags = if down { 0 } else { KEYEVENTF_KEYUP };
+                // SAFETY: only injects one key event.
+                unsafe { keybd_event(key as u8, 0, flags, 0) };
+                std::thread::sleep(Duration::from_millis(then_wait));
+            };
+            let (commands, received) = mpsc::channel();
+            start(commands, ShortcutControl::new(true));
+            std::thread::sleep(Duration::from_millis(100));
+
+            key(VK_LCONTROL, true, 60);
+            key(VK_LCONTROL, false, 100);
+            key(VK_LCONTROL, true, 500);
+            key(VK_LCONTROL, false, 500);
+            let gesture: Vec<_> = received.try_iter().collect();
+
+            // The same gesture with another key is an ordinary shortcut.
+            key(VK_LCONTROL, true, 60);
+            key(VK_LCONTROL, false, 100);
+            key(VK_LCONTROL, true, 40);
+            key(VK_F24, true, 40);
+            key(VK_F24, false, 400);
+            key(VK_LCONTROL, false, 100);
+            let chord: Vec<_> = received.try_iter().collect();
+
+            assert_eq!(
+                gesture,
+                [RecordingCommand::StartHold, RecordingCommand::StopHold]
+            );
+            assert_eq!(chord, []);
+        }
+
         #[test]
         fn tap_then_hold_records_until_release() {
             assert_eq!(
