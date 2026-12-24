@@ -2,16 +2,19 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response};
-use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 
 use rambler::models::ASR_MODEL_NAME;
 
+/// Shown before a download starts.
+pub(crate) const DOWNLOAD_SIZE: &str = "2.4 GB";
 const DOWNLOAD_ATTEMPTS: u32 = 5;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
 const QWEN_REPOSITORY: &str = "Qwen/Qwen3-ASR-0.6B";
 const CLEANER_GGUF_REPOSITORY: &str = "superwhisper/s1-mini-GGUF";
@@ -50,7 +53,11 @@ impl ModelStatus {
 
 #[derive(Debug)]
 pub(crate) enum DownloadEvent {
-    Progress(String),
+    /// Bytes so far and in total. The total is 0 if the server did not say.
+    Progress {
+        done: u64,
+        total: u64,
+    },
     Complete,
     Error(String),
 }
@@ -120,36 +127,69 @@ fn download_missing(events: &mpsc::Sender<DownloadEvent>) -> Result<()> {
         .user_agent(format!("rambler/{}", env!("CARGO_PKG_VERSION")))
         .build()?;
 
-    for file in files.iter().filter(|file| !valid_file(&file.destination)) {
+    let missing: Vec<_> = files
+        .iter()
+        .filter(|file| !valid_file(&file.destination))
+        .map(|file| {
+            let url = format!(
+                "https://huggingface.co/{}/resolve/main/{}",
+                file.repository, file.source_name
+            );
+            (file, url)
+        })
+        .collect();
+    let total = missing
+        .iter()
+        .map(|(_, url)| remote_size(&client, url))
+        .sum::<Option<u64>>()
+        .unwrap_or(0);
+
+    let mut finished = 0;
+    let mut reported = Instant::now();
+    for (file, url) in &missing {
         if let Some(parent) = file.destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        let _ = events.send(DownloadEvent::Progress(format!(
-            "Downloading {}",
-            file.source_name
-        )));
-        let url = format!(
-            "https://huggingface.co/{}/resolve/main/{}",
-            file.repository, file.source_name
-        );
-        download(&client, &url, &file.destination)
-            .with_context(|| format!("could not download {}", file.source_name))?;
+        download(&client, url, &file.destination, &mut |received| {
+            if reported.elapsed() >= PROGRESS_INTERVAL {
+                reported = Instant::now();
+                let _ = events.send(DownloadEvent::Progress {
+                    done: finished + received,
+                    total,
+                });
+            }
+        })
+        .with_context(|| format!("could not download {}", file.source_name))?;
+        finished += file.destination.metadata()?.len();
     }
 
     let _ = events.send(DownloadEvent::Complete);
     Ok(())
 }
 
+fn remote_size(client: &Client, url: &str) -> Option<u64> {
+    let response = client.head(url).send().ok()?.error_for_status().ok()?;
+    let length = response.headers().get(CONTENT_LENGTH)?;
+    length.to_str().ok()?.parse().ok()
+}
+
 /// Downloads to a temporary file and renames it once complete. An interrupted
 /// transfer continues where it stopped, also after a restart.
-fn download(client: &Client, url: &str, destination: &Path) -> Result<()> {
+///
+/// `progress` receives the number of bytes of this file that are on disk.
+fn download(
+    client: &Client,
+    url: &str,
+    destination: &Path,
+    progress: &mut impl FnMut(u64),
+) -> Result<()> {
     let mut name = destination.file_name().unwrap_or_default().to_owned();
     name.push(".rambler-download");
     let temporary = destination.with_file_name(name);
 
     let mut attempt = 1;
     loop {
-        match download_rest(client, url, &temporary) {
+        match download_rest(client, url, &temporary, progress) {
             Ok(()) => break,
             Err(error) if attempt < DOWNLOAD_ATTEMPTS && is_transient(&error) => {
                 eprintln!("download attempt {attempt} failed, retrying: {error:#}");
@@ -163,7 +203,12 @@ fn download(client: &Client, url: &str, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn download_rest(client: &Client, url: &str, temporary: &Path) -> Result<()> {
+fn download_rest(
+    client: &Client,
+    url: &str,
+    temporary: &Path,
+    progress: &mut impl FnMut(u64),
+) -> Result<()> {
     let existing = temporary.metadata().map_or(0, |metadata| metadata.len());
     let mut request = client.get(url);
     if existing > 0 {
@@ -177,7 +222,7 @@ fn download_rest(client: &Client, url: &str, temporary: &Path) -> Result<()> {
             return Ok(());
         }
         fs::remove_file(temporary)?;
-        return download_rest(client, url, temporary);
+        return download_rest(client, url, temporary, progress);
     }
     let mut response = response.error_for_status()?;
     let resumed = response.status() == StatusCode::PARTIAL_CONTENT;
@@ -191,7 +236,9 @@ fn download_rest(client: &Client, url: &str, temporary: &Path) -> Result<()> {
     } else {
         File::create(temporary)?
     };
-    let received = copy(&mut response, &mut output)?;
+    let received = copy(&mut response, &mut output, |received| {
+        progress(offset + received)
+    })?;
     output.sync_all()?;
     if let Some(expected) = expected
         && offset + received != expected
@@ -206,7 +253,11 @@ fn download_rest(client: &Client, url: &str, temporary: &Path) -> Result<()> {
 }
 
 /// `io::copy`, but with a buffer suited to files of several gigabytes.
-fn copy(input: &mut impl Read, output: &mut impl Write) -> io::Result<u64> {
+fn copy(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    mut progress: impl FnMut(u64),
+) -> io::Result<u64> {
     let mut buffer = vec![0; 1 << 20];
     let mut total = 0;
     loop {
@@ -215,6 +266,7 @@ fn copy(input: &mut impl Read, output: &mut impl Write) -> io::Result<u64> {
             Ok(count) => {
                 output.write_all(&buffer[..count])?;
                 total += count as u64;
+                progress(total);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
@@ -313,10 +365,16 @@ mod tests {
         let (url, server) = flaky_server();
         let client = Client::builder().no_proxy().build().unwrap();
 
-        download(&client, &url, &destination).unwrap();
+        let mut progress = Vec::new();
+        download(&client, &url, &destination, &mut |bytes| {
+            progress.push(bytes)
+        })
+        .unwrap();
 
         assert_eq!(fs::read(&destination).unwrap(), BODY);
         assert_eq!(server.join().unwrap(), ["", "4-"]);
+        assert!(progress.is_sorted());
+        assert_eq!(progress.last(), Some(&(BODY.len() as u64)));
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         fs::remove_dir_all(&directory).unwrap();
     }

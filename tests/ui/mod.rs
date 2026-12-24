@@ -1,6 +1,5 @@
 use super::*;
 use incular::platform::{PhysicalSize, PlatformEvent, WindowMetrics};
-use std::time::{Duration, Instant};
 
 mod motion_tests;
 
@@ -111,6 +110,44 @@ fn settings_roundtrip_keeps_one_window_and_closes_cleanly() {
     assert!(app.close_window(app.primary_window()));
     assert!(app.active_window_ids().is_empty());
     assert!(app.should_exit());
+}
+
+#[test]
+fn the_toolbar_explains_every_state() {
+    let state = State::new();
+    state.error.set(String::new());
+    state.model_status.set(Default::default());
+    assert_eq!(Status::of(&state).title, "One-time setup");
+
+    state.download.set(Download::Running {
+        done: 500,
+        total: 1_000,
+    });
+    assert_eq!(Status::of(&state).progress, Some(0.5));
+
+    finish_download(&state, Some("No connection".into()));
+    let failed = Status::of(&state);
+    assert!(failed.is_error && failed.detail == "No connection");
+
+    state.download.set(Download::Idle);
+    state.model_status.set(model_download::ModelStatus {
+        installed_files: 9,
+        total_files: 9,
+    });
+    assert_eq!(Status::of(&state).title, "Ready");
+
+    apply_event(RecordingEvent::Error("Too short".into()), &state);
+    assert_eq!(Status::of(&state).detail, "Too short");
+
+    // A new recording replaces the old error.
+    apply_event(RecordingEvent::Phase(Phase::Recording), &state);
+    state.recorded_seconds.set(75);
+    assert_eq!(Status::of(&state).title, "Listening  1:15");
+    apply_event(RecordingEvent::Phase(Phase::Processing), &state);
+    assert_eq!(Status::of(&state).title, "Transcribing…");
+    apply_event(RecordingEvent::Transcript("Hello.".into()), &state);
+    apply_event(RecordingEvent::Phase(Phase::Ready), &state);
+    assert_eq!(Status::of(&state).detail, "Hello.");
 }
 
 #[test]

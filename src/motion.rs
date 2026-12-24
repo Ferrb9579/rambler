@@ -207,7 +207,22 @@ impl Motion {
         }
     }
 
-    fn after(&self, delay: Duration, callback: impl FnOnce() + 'static) -> Option<TaskHandle> {
+    /// Runs `job` on a blocking thread, then `done` on the UI thread.
+    pub fn background<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(T, &mut Runtime) + 'static,
+    ) {
+        if let Some(spawner) = self.spawner.borrow().as_ref() {
+            spawner.spawn_into(tokio::task::spawn_blocking(job), move |result, runtime| {
+                if let Ok(Ok(value)) = result {
+                    done(value, runtime);
+                }
+            });
+        }
+    }
+
+    pub fn after(&self, delay: Duration, callback: impl FnOnce() + 'static) -> Option<TaskHandle> {
         self.spawner.borrow().as_ref().map(|spawner| {
             spawner.spawn_into(
                 async move {

@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use rambler::audio;
 use rambler::models::{InferenceJob, start_model_worker};
 
+use crate::model_download;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Phase {
     Ready,
@@ -95,6 +97,11 @@ fn start_recording(
     mode: &mut Option<RecordingMode>,
     events: &mpsc::Sender<RecordingEvent>,
 ) {
+    // Say so now rather than after someone has finished speaking.
+    if model_download::status().is_ok_and(|status| !status.installed()) {
+        send_error(events, "Download the speech models first.".to_string());
+        return;
+    }
     match audio::start_recording() {
         Ok(()) => {
             *mode = Some(recording_mode);

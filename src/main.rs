@@ -11,15 +11,16 @@ mod ui_tests;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::mpsc::Sender,
+    sync::mpsc::{Receiver, Sender},
+    time::{Duration, Instant},
 };
 
 use incular::config::{Clip, TransparencyMode, WindowSizePolicy};
 use incular::controls::{Switch, TextArea, TextFieldStyle};
 use incular::prelude::*;
-use incular::reactive::{Action, ActionState};
 
 use controller::{Phase, RecordingCommand, RecordingController, RecordingEvent};
+use model_download::DownloadEvent;
 use motion::Motion;
 use preferences::{Preferences, ShortcutControl, ThemePreference};
 
@@ -32,10 +33,11 @@ const WINDOW_INSET: f32 = SPACE_XS;
 const BORDER: f32 = 1.0;
 const ROUND_BUTTON: f32 = 40.0;
 const ACTION_HEIGHT: f32 = 36.0;
+const DRAG_HANDLE: f32 = 28.0;
 const TOOLBAR_ICON: f32 = 24.0;
 const ACTION_ICON: f32 = 20.0;
 const TOOLBAR: Size = Size {
-    width: ROUND_BUTTON * 4.0 + SPACE_SM * 3.0 + SPACE_SM * 2.0 + WINDOW_INSET * 2.0,
+    width: 380.0,
     height: ROUND_BUTTON + SPACE_SM * 2.0 + WINDOW_INSET * 2.0,
 };
 const SETTINGS: Size = Size {
@@ -64,8 +66,119 @@ struct State {
     vocabulary_status: Signal<String>,
     settings_status: Signal<String>,
     model_status: Signal<model_download::ModelStatus>,
-    download_status: Signal<String>,
-    download: Action<(), String, String>,
+    download: Signal<Download>,
+    model_check: Signal<String>,
+    recording: Rc<Cell<Option<Instant>>>,
+    recorded_seconds: Signal<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Download {
+    #[default]
+    Idle,
+    Running {
+        done: u64,
+        total: u64,
+    },
+    Failed(String),
+}
+
+impl Download {
+    fn fraction(&self) -> Option<f32> {
+        match *self {
+            Self::Running { done, total } if total > 0 => {
+                Some((done as f64 / total as f64).min(1.0) as f32)
+            }
+            _ => None,
+        }
+    }
+
+    fn progress(&self) -> String {
+        match *self {
+            Self::Running { done, total } if total > 0 => {
+                format!("{:.1} of {:.1} GB", done as f64 / 1e9, total as f64 / 1e9)
+            }
+            _ => "Connecting…".into(),
+        }
+    }
+}
+
+/// What the toolbar says about the current state.
+#[derive(Clone, Debug, PartialEq)]
+struct Status {
+    title: String,
+    detail: String,
+    is_error: bool,
+    progress: Option<f32>,
+}
+
+impl Status {
+    fn new(title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            detail: detail.into(),
+            is_error: false,
+            progress: None,
+        }
+    }
+
+    fn error(title: &str, detail: String) -> Self {
+        Self {
+            is_error: true,
+            ..Self::new(title, detail)
+        }
+    }
+
+    fn of(state: &State) -> Self {
+        let shortcut = state.preferences.get().shortcut_enabled;
+        match state.phase.get() {
+            Phase::Recording => {
+                let seconds = state.recorded_seconds.get();
+                return Self::new(
+                    format!("Listening  {}:{:02}", seconds / 60, seconds % 60),
+                    if shortcut {
+                        "Click, or let go of Ctrl, to finish"
+                    } else {
+                        "Click to finish"
+                    },
+                );
+            }
+            Phase::Processing => {
+                return Self::new("Transcribing…", "Your voice stays on this computer");
+            }
+            Phase::Ready => {}
+        }
+        match state.download.get() {
+            download @ Download::Running { .. } => {
+                return Self {
+                    progress: Some(download.fraction().unwrap_or(0.0)),
+                    ..Self::new("Downloading speech models", download.progress())
+                };
+            }
+            Download::Failed(error) => return Self::error("Download stopped", error),
+            Download::Idle => {}
+        }
+        let error = state.error.get();
+        if !error.is_empty() {
+            return Self::error("Something went wrong", error);
+        }
+        if !state.model_status.get().installed() {
+            return Self::new(
+                "One-time setup",
+                format!("Download models ({})", model_download::DOWNLOAD_SIZE),
+            );
+        }
+        let transcript = state.transcript.get();
+        if state.motion.copy_phase.get().shows_check() {
+            Self::new("Copied", "Paste it anywhere")
+        } else if !transcript.is_empty() {
+            Self::new("Ready to copy", transcript)
+        } else if shortcut {
+            Self::new("Ready", "Click, or tap then hold Ctrl")
+        } else {
+            Self::new("Ready", "Click the microphone to speak")
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -94,31 +207,10 @@ impl State {
             vocabulary_status: Signal::new(String::new()),
             settings_status: Signal::new(String::new()),
             model_status: Signal::new(model_download::status().unwrap_or_default()),
-            download_status: Signal::new(String::new()),
-            download: Action::new(|()| async move {
-                tokio::task::spawn_blocking(|| {
-                    let receiver = model_download::start();
-                    let mut latest_progress = String::new();
-                    for event in receiver {
-                        match event {
-                            model_download::DownloadEvent::Progress(message) => {
-                                latest_progress = message;
-                            }
-                            model_download::DownloadEvent::Complete => {
-                                return Ok("Models installed".to_string());
-                            }
-                            model_download::DownloadEvent::Error(message) => return Err(message),
-                        }
-                    }
-                    Err(if latest_progress.is_empty() {
-                        "Download stopped unexpectedly".to_string()
-                    } else {
-                        format!("Download stopped after: {latest_progress}")
-                    })
-                })
-                .await
-                .map_err(|error| format!("Download task failed: {error}"))?
-            }),
+            download: Signal::new(Download::Idle),
+            model_check: Signal::new(String::new()),
+            recording: Default::default(),
+            recorded_seconds: Signal::new(0),
         }
     }
 }
@@ -301,7 +393,7 @@ fn main() {
         let motion = state.motion.clone();
         app.spawn_into(
             async {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
             },
             move |result, _| {
                 if result.is_ok() {
@@ -310,6 +402,7 @@ fn main() {
             },
         );
     }
+    show_requested_state(&state);
     spawn_capture_if_requested(app.simulation());
     incular::run(app).expect("native Rambler application");
 }
@@ -398,6 +491,13 @@ fn apply_event(event: RecordingEvent, state: &State) {
         RecordingEvent::Phase(value) => {
             if value == Phase::Recording {
                 state.motion.reset_copy();
+                state.error.set(String::new());
+                let started = Instant::now();
+                state.recording.set(Some(started));
+                state.recorded_seconds.set(0);
+                count_seconds(state.clone(), started);
+            } else {
+                state.recording.set(None);
             }
             state.phase.set(value);
         }
@@ -409,6 +509,62 @@ fn apply_event(event: RecordingEvent, state: &State) {
             state.error.set(value);
         }
     }
+}
+
+fn count_seconds(state: State, started: Instant) {
+    let next = state.clone();
+    state.motion.after(Duration::from_secs(1), move || {
+        if next.recording.get() == Some(started) {
+            next.recorded_seconds.set(started.elapsed().as_secs());
+            count_seconds(next, started);
+        }
+    });
+}
+
+fn start_download(state: &State) {
+    if matches!(state.download.get(), Download::Running { .. }) {
+        return;
+    }
+    state.error.set(String::new());
+    state.download.set(Download::Running { done: 0, total: 0 });
+    let events = model_download::start();
+    let state = state.clone();
+    state.motion.clone().background(
+        move || (events.recv().ok(), events),
+        move |(event, events), runtime| follow_download(runtime, event, events, state),
+    );
+}
+
+fn follow_download(
+    runtime: &mut Runtime,
+    event: Option<DownloadEvent>,
+    events: Receiver<DownloadEvent>,
+    state: State,
+) {
+    match event {
+        Some(DownloadEvent::Progress { done, total }) => {
+            state.download.set(Download::Running { done, total });
+            runtime.spawn_blocking(
+                move || (events.recv().ok(), events),
+                move |result, runtime| match result {
+                    Ok((event, events)) => follow_download(runtime, event, events, state),
+                    Err(_) => finish_download(&state, Some("The download stopped.".into())),
+                },
+            );
+        }
+        Some(DownloadEvent::Complete) => finish_download(&state, None),
+        Some(DownloadEvent::Error(error)) => finish_download(&state, Some(error)),
+        None => finish_download(&state, Some("The download stopped.".into())),
+    }
+}
+
+fn finish_download(state: &State, error: Option<String>) {
+    state
+        .model_status
+        .set(model_download::status().unwrap_or_default());
+    state
+        .download
+        .set(error.map_or(Download::Idle, Download::Failed));
 }
 
 fn build(
@@ -505,7 +661,7 @@ fn toolbar(window: UiWindow, p: Palette) -> Widget {
 
     let drag: Widget = WindowDragRegion::new(
         Container::new()
-            .width(ROUND_BUTTON)
+            .width(DRAG_HANDLE)
             .height(ROUND_BUTTON)
             .alignment(Alignment::CENTER)
             .child(icons.drag.widget(p, TOOLBAR_ICON)),
@@ -545,13 +701,22 @@ fn toolbar(window: UiWindow, p: Palette) -> Widget {
             };
         },
     );
+    let download = state.download.get();
+    let downloading = matches!(download, Download::Running { .. });
+    // Until the models are there, the main button offers to fetch them.
+    let needs_models = phase == Phase::Ready && !state.model_status.get().installed();
     let record = round_button(
-        "Record",
+        if needs_models {
+            "Download models"
+        } else {
+            "Record"
+        },
         &state.motion,
         state.motion.record_icon.widget(
             RotationTransition::new(
                 state.motion.processing_turn.clone(),
                 match phase {
+                    Phase::Ready if needs_models => icons.download.on_accent(p, TOOLBAR_ICON),
                     Phase::Ready => icons.mic.on_accent(p, TOOLBAR_ICON),
                     Phase::Recording => icons.stop.on_accent(p, TOOLBAR_ICON),
                     Phase::Processing => icons.hourglass.widget(p, TOOLBAR_ICON),
@@ -564,8 +729,12 @@ fn toolbar(window: UiWindow, p: Palette) -> Widget {
             Phase::Recording => p.danger,
             Phase::Processing => p.strong,
         },
-        phase != Phase::Processing,
+        phase != Phase::Processing && !downloading,
         move || {
+            if needs_models {
+                start_download(&record_state);
+                return;
+            }
             record_state.motion.reset_copy();
             record_state.error.set(String::new());
             if commands.send(RecordingCommand::Toggle).is_err() {
@@ -604,9 +773,15 @@ fn toolbar(window: UiWindow, p: Palette) -> Widget {
                 )),
         )
         .child(
-            Row::new([drag, copy, record, settings])
-                .spacing(SPACE_SM)
-                .cross_axis_alignment(CrossAxisAlignment::Center),
+            Row::new([
+                drag,
+                record,
+                status_view(Status::of(&state), p),
+                copy,
+                settings,
+            ])
+            .spacing(SPACE_SM)
+            .cross_axis_alignment(CrossAxisAlignment::Center),
         );
 
     Container::new()
@@ -614,6 +789,70 @@ fn toolbar(window: UiWindow, p: Palette) -> Widget {
         .height(TOOLBAR.height)
         .padding(EdgeInsets::all(WINDOW_INSET))
         .child(bar)
+        .into()
+}
+
+fn status_view(status: Status, p: Palette) -> Widget {
+    let announcement = format!("{}. {}", status.title, status.detail);
+    let lines = if status.is_error {
+        // What went wrong matters more than a title. Settings has the full text.
+        vec![label(status.detail, 12.0, p.danger, FontWeight::W500, 2)]
+    } else {
+        let mut lines = vec![label(status.title, 13.0, p.text, FontWeight::W600, 1)];
+        if let Some(progress) = status.progress {
+            lines.push(progress_bar(progress, p));
+        }
+        lines.push(label(status.detail, 11.0, p.muted, FontWeight::W400, 1));
+        lines
+    };
+    Expanded::new(
+        Semantics::new(
+            Column::new(lines)
+                .spacing(2.0)
+                .main_axis_alignment(MainAxisAlignment::Center)
+                .cross_axis_alignment(CrossAxisAlignment::Stretch),
+        )
+        .label(announcement)
+        .live_region(true),
+    )
+    .into()
+}
+
+fn progress_bar(fraction: f32, p: Palette) -> Widget {
+    let bar = |color, child: Option<Widget>| {
+        let bar = Container::new().height(SPACE_XS).decoration(
+            BoxDecoration::new()
+                .color(color)
+                .border_radius(BorderRadius::circular(SPACE_XS / 2.0)),
+        );
+        match child {
+            Some(child) => bar.child(child),
+            None => bar,
+        }
+    };
+    let filled = FractionallySizedBox::new(bar(p.accent, None))
+        .width_factor(fraction.clamp(0.02, 1.0))
+        .alignment(Alignment::CENTER_LEFT);
+    bar(p.strong, Some(filled.into())).into()
+}
+
+/// Text that ends in an ellipsis when it needs more than `lines` lines.
+fn label(
+    value: impl Into<String>,
+    size: f32,
+    color: Color,
+    weight: FontWeight,
+    lines: usize,
+) -> Widget {
+    Text::new(value)
+        .style(
+            TextStyle::new()
+                .font_size(size)
+                .font_weight(weight)
+                .color(color),
+        )
+        .max_lines(Some(lines))
+        .overflow(TextOverflow::Ellipsis)
         .into()
 }
 
@@ -644,12 +883,21 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
                 Expanded::new(
                     Column::new([
                         text("Settings", 19.0, p.text, FontWeight::W700),
-                        text(
-                            "Rambler runs entirely on this computer",
-                            12.0,
-                            p.muted,
-                            FontWeight::W400,
-                        ),
+                        if state.settings_status.get().is_empty() {
+                            text(
+                                "Everything stays on this computer",
+                                12.0,
+                                p.muted,
+                                FontWeight::W400,
+                            )
+                        } else {
+                            text(
+                                state.settings_status.get(),
+                                12.0,
+                                p.success,
+                                FontWeight::W500,
+                            )
+                        },
                     ])
                     .spacing(SPACE_XS)
                     .main_axis_size(MainAxisSize::Min)
@@ -687,7 +935,7 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
     let vocabulary_section = section(
         icons.subject.widget(p, ACTION_ICON),
         "Vocabulary",
-        "One canonical name or phrase per line. Changes apply to the next recording.",
+        "Names and terms Rambler should spell your way, one per line. Used from the next recording.",
         vec![
             TextArea::new(state.vocabulary.clone())
                 .size(Size::new(0.0, 96.0))
@@ -732,90 +980,96 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
     );
 
     let model = state.model_status.get();
-    let download_action_state = state.download.state();
-    let downloading = matches!(download_action_state, ActionState::Loading);
-    let download_message = match &download_action_state {
-        ActionState::Idle => state.download_status.get(),
-        ActionState::Loading => "Downloading missing model files…".to_string(),
-        ActionState::Ready(message) => message.clone(),
-        ActionState::Error(error) => format!("{error:?}"),
+    let installed = model.installed();
+    let download = state.download.get();
+    let downloading = matches!(download, Download::Running { .. });
+    let model_message = match &download {
+        Download::Running { .. } => download.progress(),
+        Download::Failed(error) => error.clone(),
+        Download::Idle => state.model_check.get(),
     };
     let recheck_state = state.clone();
     let download_state = state.clone();
+    let recheck = action_button(
+        if state.motion.confirmed("Recheck") {
+            icons.check.widget(p, ACTION_ICON)
+        } else {
+            icons.refresh.widget(p, ACTION_ICON)
+        },
+        "Recheck",
+        p,
+        false,
+        !downloading,
+        &state.motion,
+        move || {
+            match model_download::status() {
+                Ok(status) => {
+                    recheck_state.model_status.set(status);
+                    recheck_state.motion.confirm("Recheck");
+                    recheck_state.model_check.set("Checked".into());
+                }
+                Err(error) => {
+                    recheck_state.model_check.set(format!("{error:#}"));
+                }
+            };
+        },
+    );
+    let mut model_actions = vec![recheck];
+    if !installed {
+        model_actions.push(action_button(
+            if downloading {
+                icons.hourglass.on_accent(p, ACTION_ICON)
+            } else {
+                icons.download.on_accent(p, ACTION_ICON)
+            },
+            "Download missing",
+            p,
+            true,
+            !downloading,
+            &state.motion,
+            move || start_download(&download_state),
+        ));
+    }
+    let mut model_body = vec![setting_row(
+        if installed {
+            "Ready to use"
+        } else {
+            "Needed before you can record"
+        },
+        format!(
+            "{} of {} files installed",
+            model.installed_files, model.total_files
+        ),
+        badge(
+            if installed {
+                "Installed"
+            } else {
+                "Missing files"
+            },
+            installed,
+            p,
+        ),
+        p,
+    )];
+    if downloading {
+        model_body.push(progress_bar(download.fraction().unwrap_or(0.0), p));
+    }
+    model_body.push(action_line(
+        model_message,
+        Row::new(model_actions)
+            .spacing(SPACE_SM)
+            .main_axis_size(MainAxisSize::Min)
+            .into(),
+        p,
+    ));
     let model_section = section(
         icons.download.widget(p, ACTION_ICON),
-        "Local models",
-        "Downloads only the assets required by the model names compiled into Rambler.",
-        vec![
-            setting_row(
-                "Qwen3-ASR + S1-mini",
-                format!(
-                    "{} of {} required files",
-                    model.installed_files, model.total_files
-                ),
-                badge(
-                    if model.installed() {
-                        "Installed"
-                    } else {
-                        "Missing files"
-                    },
-                    model.installed(),
-                    p,
-                ),
-                p,
-            ),
-            action_line(
-                download_message,
-                Row::new([
-                    action_button(
-                        if state.motion.confirmed("Recheck") {
-                            icons.check.widget(p, ACTION_ICON)
-                        } else {
-                            icons.refresh.widget(p, ACTION_ICON)
-                        },
-                        "Recheck",
-                        p,
-                        false,
-                        !downloading,
-                        &state.motion,
-                        move || {
-                            match model_download::status() {
-                                Ok(status) => {
-                                    recheck_state.model_status.set(status);
-                                    recheck_state.motion.confirm("Recheck");
-                                    recheck_state.download_status.set("Checked".into());
-                                }
-                                Err(error) => {
-                                    recheck_state.download_status.set(format!("{error:#}"));
-                                }
-                            };
-                        },
-                    ),
-                    action_button(
-                        if downloading {
-                            icons.hourglass.on_accent(p, ACTION_ICON)
-                        } else {
-                            icons.download.on_accent(p, ACTION_ICON)
-                        },
-                        "Download missing",
-                        p,
-                        true,
-                        !downloading && !model.installed(),
-                        &state.motion,
-                        move || {
-                            if model.installed() {
-                                return;
-                            }
-                            let _ = download_state.download.dispatch(());
-                        },
-                    ),
-                ])
-                .spacing(SPACE_SM)
-                .main_axis_size(MainAxisSize::Min)
-                .into(),
-                p,
-            ),
-        ],
+        "Speech models",
+        format!(
+            "Turn your voice into text without the internet. One {} download.",
+            model_download::DOWNLOAD_SIZE
+        ),
+        model_body,
         p,
     );
 
@@ -825,11 +1079,11 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
     let appearance = section(
         icons.palette.widget(p, ACTION_ICON),
         "Appearance",
-        "Choose how Rambler looks and behaves above other windows.",
+        "How Rambler looks and where it stays.",
         vec![
             setting_row(
                 "Theme",
-                "Follow the system or choose a palette",
+                "Match your system, or pick one",
                 Widget::from(
                     Row::new([
                         theme_button("System", ThemePreference::System, &state, p),
@@ -843,7 +1097,7 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
             ),
             setting_row(
                 "Always on top",
-                "Keep the compact toolbar above other windows",
+                "Keep the toolbar above other windows",
                 Switch::new(current.always_on_top)
                     .active_track_color(p.accent)
                     .on_changed(move |value| {
@@ -870,10 +1124,10 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
     let shortcut = section(
         icons.keyboard.widget(p, ACTION_ICON),
         "Shortcut",
-        "Tap Ctrl once, then press Ctrl again and hold while speaking. Release to submit.",
+        "Tap Ctrl once, then hold Ctrl while you speak. Let go to finish.",
         vec![setting_row(
-            "Global Ctrl shortcut",
-            "Ctrl+C and other normal shortcuts still pass through",
+            "Ctrl shortcut",
+            "Works in every app. Ctrl+C and others are unaffected",
             Switch::new(current.shortcut_enabled)
                 .active_track_color(p.accent)
                 .on_changed(move |value| {
@@ -889,7 +1143,7 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
     let about = section(
         icons.info.widget(p, ACTION_ICON),
         "About",
-        "A private, CPU-only dictation pipeline with no hosted inference.",
+        "Private dictation that runs entirely on your processor.",
         vec![
             about_row("Rambler", concat!("v", env!("CARGO_PKG_VERSION")), p),
             about_row("Pipeline", "Audio → ASR → Cleaner → Output", p),
@@ -897,23 +1151,26 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
         ],
         p,
     );
-    let mut sections = vec![
-        vocabulary_section,
-        model_section,
-        appearance,
-        shortcut,
-        about,
-    ];
+    // Setup comes first until it is done, then makes room for everyday settings.
+    let mut sections = if installed {
+        vec![
+            shortcut,
+            vocabulary_section,
+            appearance,
+            model_section,
+            about,
+        ]
+    } else {
+        vec![
+            model_section,
+            shortcut,
+            vocabulary_section,
+            appearance,
+            about,
+        ]
+    };
     if !state.error.get().is_empty() {
         sections.insert(0, text(state.error.get(), 12.0, p.danger, FontWeight::W500));
-    }
-    if !state.settings_status.get().is_empty() {
-        sections.push(text(
-            state.settings_status.get(),
-            11.0,
-            p.success,
-            FontWeight::W500,
-        ));
     }
     let content = SingleChildScrollView::new(
         Column::new(sections)
@@ -976,7 +1233,7 @@ fn round_button(
 fn section(
     icon: Widget,
     title: &'static str,
-    description: &'static str,
+    description: impl Into<String>,
     body: Vec<Widget>,
     p: Palette,
 ) -> Widget {
@@ -1006,8 +1263,8 @@ fn section(
                         ),
                         Widget::from(Expanded::new(
                             Column::new([
-                                text(title, 14.0, p.text, FontWeight::W600),
-                                text(description, 11.0, p.muted, FontWeight::W400),
+                                text(title, 15.0, p.text, FontWeight::W600),
+                                text(description, 12.0, p.muted, FontWeight::W400),
                             ])
                             .spacing(SPACE_XS)
                             .cross_axis_alignment(CrossAxisAlignment::Start),
@@ -1037,8 +1294,8 @@ fn setting_row(
     Row::new([
         Expanded::new(
             Column::new([
-                text(title, 12.0, p.text, FontWeight::W600),
-                text(description, 10.0, p.muted, FontWeight::W400),
+                text(title, 13.0, p.text, FontWeight::W600),
+                text(description, 11.5, p.muted, FontWeight::W400),
             ])
             .spacing(SPACE_XS)
             .cross_axis_alignment(CrossAxisAlignment::Start),
@@ -1084,7 +1341,7 @@ fn theme_button(label: &'static str, theme: ThemePreference, state: &State, p: P
 fn persist(state: &State, next: Preferences) {
     state.shortcut.set_enabled(next.shortcut_enabled);
     match next.save() {
-        Ok(()) => state.settings_status.set("Saved".into()),
+        Ok(()) => state.settings_status.set("Settings saved".into()),
         Err(error) => state
             .settings_status
             .set(format!("Could not save: {error:#}")),
@@ -1170,7 +1427,7 @@ fn badge(label: &'static str, installed: bool, p: Palette) -> Widget {
         .padding(EdgeInsets::symmetric(SPACE_SM, SPACE_XS))
         .decoration(
             BoxDecoration::new()
-                .color(if installed { p.accent_soft } else { p.strong })
+                .color(if installed { p.success_soft } else { p.strong })
                 .border_radius(BorderRadius::circular(12.0)),
         )
         .child(text(
@@ -1234,6 +1491,61 @@ impl UiWindow {
     }
 }
 
+/// Visual QA can photograph any toolbar state without models or a microphone.
+fn show_requested_state(state: &State) {
+    if std::env::var_os("RAMBLER_CAPTURE").is_none() {
+        return;
+    }
+    // Only this process sees the theme; the saved preference stays as it is.
+    if let Ok(theme) = std::env::var("RAMBLER_CAPTURE_THEME") {
+        let mut preferences = state.preferences.get();
+        preferences.theme = if theme == "light" {
+            ThemePreference::Light
+        } else {
+            ThemePreference::Dark
+        };
+        state.preferences.set(preferences);
+    }
+    let Ok(requested) = std::env::var("RAMBLER_CAPTURE_STATE") else {
+        return;
+    };
+    let complete = model_download::ModelStatus {
+        installed_files: 9,
+        total_files: 9,
+    };
+    let missing = model_download::ModelStatus::default();
+    state.model_status.set(match requested.as_str() {
+        "setup" | "downloading" => missing,
+        _ => complete,
+    });
+    match requested.as_str() {
+        "recording" => {
+            state.recorded_seconds.set(67);
+            state.phase.set(Phase::Recording);
+        }
+        "processing" => {
+            state.phase.set(Phase::Processing);
+        }
+        "transcript" => {
+            state
+                .transcript
+                .set("Please send the revised project plan to the team before lunch.".into());
+        }
+        "error" => {
+            state
+                .error
+                .set("The model worker stopped unexpectedly.".into());
+        }
+        "downloading" => {
+            state.download.set(Download::Running {
+                done: 1_020_000_000,
+                total: 2_375_000_000,
+            });
+        }
+        _ => {}
+    }
+}
+
 fn spawn_capture_if_requested(simulation: incular::testing::Simulation) {
     let Ok(path) = std::env::var("RAMBLER_CAPTURE") else {
         return;
@@ -1251,9 +1563,9 @@ fn spawn_capture_if_requested(simulation: incular::testing::Simulation) {
             let initial = simulation.capture()?;
             if let Some(directory) = &sequence {
                 std::fs::create_dir_all(directory)?;
-                let until = std::time::Instant::now() + std::time::Duration::from_millis(3600);
+                let until = Instant::now() + Duration::from_millis(3600);
                 let mut index = 0;
-                while std::time::Instant::now() < until {
+                while Instant::now() < until {
                     let frame = simulation.capture()?;
                     image::save_buffer(
                         std::path::Path::new(directory).join(format!("{index:03}.png")),
@@ -1263,7 +1575,7 @@ fn spawn_capture_if_requested(simulation: incular::testing::Simulation) {
                         image::ColorType::Rgba8,
                     )?;
                     index += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    std::thread::sleep(Duration::from_millis(40));
                 }
             }
             let scale = initial.width() as f32 / TOOLBAR.width;
@@ -1287,6 +1599,7 @@ fn spawn_capture_if_requested(simulation: incular::testing::Simulation) {
             } else {
                 capture_at_size(&simulation, TOOLBAR, scale)?
             };
+            let overflowing = shows_overflow(frame.pixels());
             image::save_buffer(
                 path,
                 frame.pixels(),
@@ -1294,6 +1607,7 @@ fn spawn_capture_if_requested(simulation: incular::testing::Simulation) {
                 frame.height(),
                 image::ColorType::Rgba8,
             )?;
+            anyhow::ensure!(!overflowing, "some content does not fit its container");
             Ok(())
         })();
         if let Err(error) = &result {
@@ -1305,6 +1619,17 @@ fn spawn_capture_if_requested(simulation: incular::testing::Simulation) {
     });
 }
 
+/// Debug builds of Incular mark content that does not fit with yellow stripes,
+/// a color Rambler does not use.
+fn shows_overflow(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[0] > 180 && pixel[1] > 180 && pixel[2] < 80)
+        .count()
+        > 4
+}
+
 fn capture_at_size(
     simulation: &incular::testing::Simulation,
     logical: Size,
@@ -1312,7 +1637,7 @@ fn capture_at_size(
 ) -> anyhow::Result<incular::testing::Screenshot> {
     // Native resize completion is asynchronous. Inspect actual frames instead
     // of relying on a fixed number of redraws or a timing-dependent sleep.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(5);
     // The scale estimate comes from a small, rounded physical toolbar, and
     // content sizing can round outward once more on fractional-scale desktops.
     let tolerance = (3.0 * scale).max(4.0);
@@ -1325,7 +1650,7 @@ fn capture_at_size(
             return Ok(frame);
         }
         settled = matches;
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             anyhow::bail!(
                 "window did not resize to {} × {} at scale {scale}; last capture was {} × {}",
                 logical.width,
