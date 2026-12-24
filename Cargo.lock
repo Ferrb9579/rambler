@@ -4694,11 +4694,11 @@ dependencies = [
 
 [[package]]
 name = "qwen-asr"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f2d649ea1585c574469353ac89a891d53548c7b9422034f8e1b14743632606f"
+version = "0.11.5"
 dependencies = [
+ "gemm",
  "libc",
+ "memmap2",
 ]
 
 [[package]]
