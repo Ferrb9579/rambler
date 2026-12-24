@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly, so a changed runner image or model file is noticed.
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
+      - run: cargo fmt --check
+
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: &platforms
+          # RUSTFLAGS replaces the target-cpu=native in .cargo/config.toml.
+          # Runners differ, so native code cached by one can crash another.
+          - { name: Linux, os: ubuntu-24.04, rustflags: -C target-cpu=x86-64-v3 }
+          - { name: Windows, os: windows-latest, rustflags: -C target-cpu=x86-64-v3 }
+          - { name: macOS, os: macos-latest, rustflags: "" }
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &linux-packages
+        name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libvulkan-dev \
+            libasound2-dev libopenblas-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libfontconfig1-dev fonts-dejavu-core mesa-vulkan-drivers xvfb
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --all-targets --no-deps --locked -- -D warnings
+      - name: Clippy without system OpenBLAS
+        if: runner.os == 'Linux'
+        run: cargo clippy --all-targets --no-deps --locked --no-default-features --features desktop -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Open the app and visit every page
+        run: |
+          mkdir -p screenshots
+          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a "$@"; else "$@"; fi; }
+          export RAMBLER_CAPTURE_EXIT=1
+          RAMBLER_CAPTURE=screenshots/roundtrip.png RAMBLER_CAPTURE_ROUNDTRIP=1 \
+            run target/debug/rambler
+          for theme in light dark; do
+            export RAMBLER_CAPTURE_THEME=$theme
+            for state in setup downloading ready recording processing transcript error; do
+              RAMBLER_CAPTURE=screenshots/$theme-$state.png RAMBLER_CAPTURE_STATE=$state \
+                run target/debug/rambler
+            done
+            RAMBLER_CAPTURE=screenshots/$theme-settings.png RAMBLER_CAPTURE_SETTINGS=1 \
+              run target/debug/rambler
+          done
+        timeout-minutes: 10
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: screenshots-${{ matrix.name }}
+          path: screenshots
+          if-no-files-found: ignore
+
+  # Transcribes a real recording with the real models.
+  speech:
+    name: Speech (${{ matrix.name }})
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: *platforms
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *linux-packages
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: assets/models
+          key: models-${{ hashFiles('src/model_download.rs') }}
+          enableCrossOsArchive: true
+      - name: Download models with Rambler's downloader
+        run: cargo test --release --locked --bin rambler downloads_the_real_models -- --ignored
+      - name: Transcribe
+        run: |
+          curl -fsSL --retry 5 -o speech.wav \
+            https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.8.0/samples/jfk.wav
+          RAMBLER_E2E_WAV=speech.wav RAMBLER_PROFILE=1 cargo test --release --locked \
+            --test e2e_audio speech_pipeline -- --ignored --exact --nocapture | tee transcript.txt
+          grep -i "ask not what your country can do for you" transcript.txt
+
+  build:
+    name: Build (${{ matrix.name }})
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: *platforms
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *linux-packages
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Without OpenBLAS, so the Linux binary does not need it installed.
+      - run: cargo build --release --locked --no-default-features --features desktop
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rambler-${{ matrix.name }}
+          path: |
+            target/release/rambler
+            target/release/rambler.exe
+          if-no-files-found: error

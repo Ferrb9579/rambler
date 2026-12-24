@@ -30,3 +30,7 @@ android = []
 macos-ffi = []
 int8-prefill = []
 int8-encoder = []
+
+[lints.cargo]
+# Linux builds that link OpenBLAS do not use `gemm`.
+unused_dependencies = "allow"
