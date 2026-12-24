@@ -29,6 +29,7 @@ const SPACE_SM: f32 = 8.0;
 const SPACE_MD: f32 = 12.0;
 const SPACE_LG: f32 = 16.0;
 const WINDOW_INSET: f32 = SPACE_XS;
+const BORDER: f32 = 1.0;
 const ROUND_BUTTON: f32 = 40.0;
 const ACTION_HEIGHT: f32 = 36.0;
 const TOOLBAR_ICON: f32 = 24.0;
@@ -455,7 +456,12 @@ fn build(
         View::Settings => settings(window, palette),
         View::Toolbar => toolbar(window, palette),
     };
-    FadeTransition::new(page_opacity, content).into()
+    // Incular does not assume a text direction, and Rambler's UI is English only.
+    Directionality::new(
+        TextDirection::Ltr,
+        FadeTransition::new(page_opacity, content),
+    )
+    .into()
 }
 
 fn system_prefers_dark(cx: &BuildContext) -> bool {
@@ -587,11 +593,12 @@ fn toolbar(window: UiWindow, p: Palette) -> Widget {
     let bar = Container::new()
         .width(TOOLBAR.width - WINDOW_INSET * 2.0)
         .height(TOOLBAR.height - WINDOW_INSET * 2.0)
-        .padding(EdgeInsets::all(SPACE_SM))
+        // A container also insets its child by the border width.
+        .padding(EdgeInsets::all(SPACE_SM - BORDER))
         .decoration(
             BoxDecoration::new()
                 .color(p.surface)
-                .border(Border::new(1.0, p.border))
+                .border(Border::new(BORDER, p.border))
                 .border_radius(BorderRadius::circular(
                     (TOOLBAR.height - WINDOW_INSET * 2.0) / 2.0,
                 )),
