@@ -1,25 +1,24 @@
 # Installing Rambler
 
-Rambler is currently developed and tested on 64-bit Ubuntu Linux. It can also
-be built on macOS and Windows, with the platform limitations listed below.
+Rambler runs on 64-bit Linux, macOS, and Windows with the same features.
 
 ## Requirements
 
-- A 64-bit CPU and operating system
+- A 64-bit CPU and operating system. Intel and AMD CPUs need AVX2 and FMA (2013
+  or newer)
 - A working microphone
-- Rust's current stable toolchain and Cargo
-- The current Incular checkout beside Rambler at `../incular` (Cargo uses local
-  path dependencies)
-- A desktop session and a compatible Vulkan, OpenGL, Metal, or DirectX GPU driver
-- About 2.8 GB for the included model assets, plus space for the Rust build
+- Rust 1.99 or newer and Cargo
+- A desktop session with Vulkan or OpenGL on Linux, Metal on macOS, or
+  Direct3D 11 on Windows (which also works without a GPU)
+- About 3 GB for the models (a 2.4 GB download), plus space for the Rust build
 - Enough memory to load the ASR and cleaner models; 8 GB of available RAM is a
   practical minimum for the current model pair
 
 Rambler runs inference locally on the CPU. It does not require CUDA, ROCm,
 Python, Node.js, a server, or API keys.
 
-The following files must exist before transcription can run. The app can open
-without them; use **Settings → Download missing** to install them:
+The following files must exist before transcription can run. On first start,
+click the download button on the toolbar to install them:
 
 ```text
 assets/models/qwen3-asr-0.6b/model.safetensors
@@ -28,7 +27,7 @@ assets/models/s1-mini-tokenizer.json
 ```
 
 Keep the entire `assets/models/qwen3-asr-0.6b/` directory; the tokenizer,
-configuration, and sidecar files in it are also required. Model selection is
+configuration files in it are also required. Model selection is
 described in the main [README](README.md#selecting-an-asr-model).
 
 ## Install Rust
@@ -59,7 +58,8 @@ OpenBLAS:
 ```bash
 pkexec apt-get update
 pkexec apt-get install build-essential curl pkg-config lld \
-  libxkbcommon-dev libwayland-dev libvulkan-dev libasound2-dev libopenblas-dev
+  libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libvulkan-dev \
+  libasound2-dev libopenblas-dev
 ```
 
 Install the one-time keyboard access rule used by the global Ctrl gestures:
@@ -136,8 +136,9 @@ separate OpenBLAS installation is not needed. macOS will ask for microphone
 access the first time Rambler records; allow it under **System Settings →
 Privacy & Security → Microphone** if it was previously denied.
 
-Current limitation: the global tap-then-hold Ctrl gesture is implemented only
-on Linux. On macOS, use the microphone button.
+The Ctrl gesture only reads whether Ctrl is held. If it does not respond, allow
+Rambler (or the terminal that started it) under **System Settings → Privacy &
+Security → Input Monitoring**. The microphone button always works.
 
 ## Windows 10 and 11
 
@@ -146,21 +147,18 @@ Install:
 1. Visual Studio 2022 Build Tools with **Desktop development with C++** and a
    Windows SDK.
 2. Rust using `rustup-init.exe` and the stable MSVC toolchain.
-3. A current graphics driver supporting DirectX 12, Vulkan, or OpenGL.
 
-The current BLAS-optimized Qwen build supports Linux OpenBLAS and macOS
-Accelerate. On Windows, use the portable CPU fallback:
+Then run from the repository root:
 
 ```powershell
-cargo run --release --no-default-features --features desktop
+cargo run --release
 ```
 
 Allow microphone access when Windows asks. If it was denied, enable it under
 **Settings → Privacy & security → Microphone**.
 
-Current limitations: the Windows fallback is substantially slower than the
-Linux OpenBLAS build, and the global tap-then-hold Ctrl gesture is currently
-Linux-only. The microphone button remains available.
+The Ctrl gesture needs no setup. Windows hides key presses from Rambler while a
+program running as administrator is in front; use the microphone button there.
 
 ## Verify the installation
 
@@ -174,13 +172,12 @@ scripts/test-constrained.sh cargo clippy --all-targets --locked -- -D warnings
 cargo run --release
 ```
 
-On macOS, run Cargo checks directly. On Windows, also use the portable feature
-flags shown above for commands that build the desktop binary:
+On macOS and Windows, run Cargo directly:
 
 ```powershell
-cargo test --all-targets --no-default-features --features desktop
-cargo clippy --all-targets --no-default-features --features desktop -- -D warnings
-cargo run --release --no-default-features --features desktop
+cargo test --workspace --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo run --release
 ```
 
 Successful startup opens the small Rambler toolbar. Click the microphone,
@@ -192,7 +189,7 @@ Copy button becomes enabled after a transcript is produced.
 ### The desktop window cannot start
 
 Run from a graphical desktop session and check that a compatible Vulkan or
-OpenGL driver is installed. Incular draws the UI through WGPU.
+OpenGL driver is installed on Linux.
 
 ### A test exceeds memory or hangs
 
@@ -238,8 +235,9 @@ test -f assets/models/s1-mini-q4_k_m.gguf
 test -f assets/models/s1-mini-tokenizer.json
 ```
 
-Open **Settings → Download missing** to fetch required assets, then record
-again. Downloads run only when explicitly requested.
+Click the download button on the toolbar, or **Settings → Download missing**,
+then record again. Downloads run only when explicitly requested, and continue
+where they stopped after an interruption.
 
 ## Upstream platform references
 

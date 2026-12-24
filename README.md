@@ -1,7 +1,7 @@
 # Rambler
 
-Rambler is a small, entirely local voice-to-text desktop app written in Rust
-and Incular.
+Rambler is a small, entirely local voice-to-text desktop app for Linux, macOS,
+and Windows, written in Rust and Incular.
 
 See [INSTALL.md](INSTALL.md) for Linux, macOS, and Windows prerequisites and
 installation commands.
@@ -86,27 +86,35 @@ cargo run --release
 ```
 
 The repository's Cargo configuration applies native x86-64 CPU tuning, so no
-shell variables or wrapper command are required.
+shell variables or wrapper command are required. A binary built this way may not
+run on an older CPU; CI builds portable ones. On x86-64, speech recognition needs
+a CPU with AVX2 and FMA (2013 or newer), and Rambler says so if they are missing.
 
-The default `qwen-blas` Cargo feature enables OpenBLAS on Linux (Accelerate on
-macOS). Rambler pins each OpenBLAS call to one internal thread because Qwen
-already distributes matrix work over its own pool; this avoids nested thread
-oversubscription. Qwen uses up to 16 workers, configured by the compile-time
+Matrix multiplication uses the fastest library each platform offers:
+
+- Linux: OpenBLAS, through the default `qwen-blas` Cargo feature
+- macOS: the built-in Accelerate framework
+- Windows, and Linux without `qwen-blas`: the pure-Rust `gemm` crate, which
+  needs nothing installed
+
+Speech recognition uses up to 16 workers, configured by the compile-time
 `ASR_CPU_THREADS` constant in `src/models/config.rs`.
 
-One release-mode run on this 16-core Ryzen laptop with the included 11-second
-JFK fixture measured:
+Release builds measured with an 11-second JFK recording, after the models are
+loaded:
 
-| Build | Qwen ASR | S1 cleanup | Total |
+| Machine and library | Qwen ASR | S1 cleanup | Total |
 | --- | ---: | ---: | ---: |
-| Native, pure Rust, 8 workers | 78.82 s | 0.80 s | 79.62 s |
-| Native, OpenBLAS, 16 workers | 1.22 s | 0.82 s | 2.04 s |
+| 16-core Ryzen laptop, Linux, OpenBLAS (earlier version) | 1.22 s | 0.82 s | 2.04 s |
+| Ryzen 9 8940HX, Windows, `gemm` | 2.30 s | 1.54 s | 3.84 s |
+| Same machine, Linux in Docker, OpenBLAS | 2.08 s | 2.74 s | 4.82 s |
+| Same machine, Linux in Docker, `gemm` | 5.86 s | 3.44 s | 9.31 s |
 
-That is about a 65x ASR latency reduction for this fixture. Treat it as a local
-before/after measurement, not a cross-machine benchmark.
+Before `gemm`, a build without a system BLAS took 78.82 s for ASR. Treat these as
+single local measurements, not a cross-machine benchmark.
 
-For a portable build without a BLAS dependency, disable default features and
-explicitly restore the desktop feature. This is substantially slower on x86:
+To build on Linux without OpenBLAS, disable default features and restore the
+desktop feature:
 
 ```bash
 cargo run --release --no-default-features --features desktop
@@ -116,7 +124,16 @@ The 573 MB `qwen-asr-int8.sidecar` speeds warm model loading and reduces
 duplicated memory, but qwen-asr 0.11's INT8 execution kernels are ARM-specific;
 it does not make Qwen inference INT8 on this x86-64 machine.
 
+### The bundled speech engine
+
+`vendor/qwen-asr` is a patched copy of the `qwen-asr` crate, whose releases build
+only on Unix. [PATCHES.md](vendor/qwen-asr/PATCHES.md) lists every change.
+
 ## Run
+
+The toolbar always says what Rambler is doing and what to do next. On the first
+start it offers the one-time model download (2.4 GB) and shows its progress. An
+interrupted download continues where it stopped.
 
 Click the microphone once to record and again to stop. For keyboard
 push-to-talk, tap either Ctrl key once, then press Ctrl again and keep holding
@@ -139,7 +156,12 @@ disable the global shortcut, change always-on-top behavior, and view build and
 model information. Preferences persist in `assets/settings.json`; vocabulary
 changes apply to the next recording without reloading the models.
 
-On Linux, the global Ctrl gesture reads keyboard events without grabbing or
+Outside a project directory, models and preferences live in
+`%LOCALAPPDATA%\Rambler` on Windows, `~/Library/Application Support/Rambler` on
+macOS, and `~/.local/share/rambler` (or `$XDG_DATA_HOME/rambler`) on Linux.
+
+The Ctrl gesture works on Linux, macOS, and Windows, and needs no setup on
+Windows. On Linux, the global Ctrl gesture reads keyboard events without grabbing or
 blocking them. Install its device-access rule once:
 
 ```bash
@@ -207,17 +229,33 @@ To capture the copy animation for visual QA, add `RAMBLER_CAPTURE_COPY=1` and
 (omit `RAMBLER_CAPTURE_SETTINGS` and `RAMBLER_CAPTURE_ROUNDTRIP`). This previews
 the success animation without changing the clipboard or loading model weights.
 
+`RAMBLER_CAPTURE_STATE` captures the toolbar in one state (`setup`,
+`downloading`, `ready`, `recording`, `processing`, `transcript`, or `error`), and
+`RAMBLER_CAPTURE_THEME` sets `light` or `dark`. A debug build exits with an error
+when content does not fit its container.
+
 Additional ignored tests in `tests/e2e_audio.rs` cover vocabulary names and a
 larger fixture matrix when those WAV directories are available.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on Linux, Windows, and macOS. Every push to
+`master` and every pull request checks formatting and lints, runs the tests, and
+opens the real app to photograph every toolbar state. Pushes, weekly runs, and
+manual runs also download the real models, transcribe a recording, and build
+release binaries. Screenshots and binaries are attached to each run.
 
 ## Project layout
 
 - `src/audio.rs` - microphone capture, mono conversion, and 16 kHz resampling
 - `src/models.rs` - worker and simple end-to-end model pipeline
 - `src/models/` - ASR adapter, cleaner, config, paths, and vocabulary
+- `src/ctrl_shortcut.rs` - global tap-then-hold Ctrl gesture
+- `src/model_download.rs` - resumable model downloads
 - `src/main.rs` - Incular UI, native window controls, and worker hand-off
 - `src/preferences.rs` - persistent settings
 - `tests/ui/` - window lifecycle and settings navigation checks
 - `tests/e2e_audio.rs` - real worker-path audio tests
 - `scripts/test-constrained.sh` - Linux memory- and time-limited command runner
+- `vendor/qwen-asr/` - patched speech engine
 - `assets/models/` - local model assets and vocabulary
