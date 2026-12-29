@@ -83,6 +83,7 @@ struct State {
     window_focused: Rc<Cell<bool>>,
     starts_with_computer: Signal<bool>,
     placement: Placement,
+    room: pill::Room,
 }
 
 /// Where the window stands on the screen.
@@ -94,6 +95,9 @@ struct Placement {
     /// The size the native window was last told to have.
     fitted: Rc<Cell<Option<Size>>>,
     waits_for_window: Rc<Cell<bool>>,
+    /// Resizing a window flickers. Where part of a window can be switched off,
+    /// the indicator's window keeps one size.
+    keeps_size: Rc<Cell<bool>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -162,6 +166,16 @@ impl State {
             window_focused: Default::default(),
             starts_with_computer: Signal::new(startup::starts_with_computer()),
             placement: Placement::default(),
+            room: Default::default(),
+        }
+    }
+
+    /// The window size while the indicator is showing.
+    fn pill_window(&self) -> Size {
+        if self.placement.keeps_size.get() {
+            pill::LARGEST
+        } else {
+            self.room.size()
         }
     }
 
@@ -184,6 +198,9 @@ fn keep_passive(state: &State) {
         state.view.get() == View::Pill,
         // Without a taskbar button, a covered window could not be found.
         !state.preferences.get().always_on_top,
+        // The rest of the window lets clicks through to the app below.
+        (state.view.get() == View::Pill && state.placement.keeps_size.get())
+            .then(|| (state.room.size(), pill::LARGEST)),
     );
     if !applied && !state.placement.waits_for_window.replace(true) {
         let next = state.clone();
@@ -359,6 +376,7 @@ fn main() {
     let app = create_application(state.clone(), icons, controller);
     if std::env::var_os("RAMBLER_CAPTURE").is_none() {
         state.delivers.set(true);
+        state.placement.keeps_size.set(overlay::CAN_LIMIT_AREA);
         if state.preferences.get().paste {
             output::prepare();
         }
@@ -577,7 +595,6 @@ fn build(
 ) -> Widget {
     state.motion.bind(cx, state.phase.get());
     state.window_focused.set(cx.window_focused());
-    keep_passive(&state);
     let preference = state.preferences.get().theme;
     let palette = match preference {
         ThemePreference::Light => Palette::light(),
@@ -592,11 +609,19 @@ fn build(
         commands,
     };
     let view = window.state.view.get();
-    let pill = Pill::of(&window.state);
+    let mut pill = Pill::of(&window.state);
     let expected = match view {
-        View::Pill => pill.size(),
-        View::Settings => SETTINGS,
+        View::Pill => {
+            pill = window.state.room.present(pill, &window.state.motion);
+            window.state.room.follow(pill.size(), &window.state.motion);
+            window.state.pill_window()
+        }
+        View::Settings => {
+            window.state.room.leave();
+            SETTINGS
+        }
     };
+    keep_passive(&window.state);
     let viewport = cx.viewport();
     let tolerance = 1.0 / cx.scale_factor() as f32;
     let resized = (viewport.width - expected.width).abs() > tolerance
@@ -1203,6 +1228,10 @@ impl UiWindow {
             self.state.hovered.set(false);
             self.state.view.set(view);
         }
+        if view == View::Pill {
+            let pill = Pill::of(&self.state);
+            self.state.room.follow(pill.size(), &self.state.motion);
+        }
         self.fit();
         match view {
             View::Settings => {
@@ -1220,7 +1249,7 @@ impl UiWindow {
     fn fit(&self) {
         let view = self.state.view.get();
         let size = match view {
-            View::Pill => Pill::of(&self.state).size(),
+            View::Pill => self.state.pill_window(),
             View::Settings => SETTINGS,
         };
         keep_passive(&self.state);
@@ -1295,6 +1324,14 @@ impl UiWindow {
     }
 }
 
+/// Stands in for a voice in screenshots, which record nothing.
+fn sample_voice() -> f32 {
+    let seconds = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0.0, |time| (time.as_millis() % 60_000) as f32 / 1_000.0);
+    (0.6 + 0.3 * (seconds * 9.0).sin() + 0.15 * (seconds * 23.0).sin()).clamp(0.0, 1.0)
+}
+
 /// Visual QA can photograph any state of the indicator without models or a microphone.
 fn show_requested_state(state: &State) {
     if std::env::var_os("RAMBLER_CAPTURE").is_none() {
@@ -1331,6 +1368,7 @@ fn show_requested_state(state: &State) {
         }
         "recording" | "handsfree" => {
             state.hands_free.set(requested == "handsfree");
+            state.motion.voice.set(sample_voice);
             state.phase.set(Phase::Recording);
         }
         "processing" => {

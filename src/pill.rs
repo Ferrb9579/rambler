@@ -3,6 +3,10 @@
 
 use super::*;
 use crate::motion::BARS;
+use incular::animation::Curve;
+use incular::widgets::{
+    AnimatedContainer, AnimatedSwitcher, ClipRRect, IgnorePointer, KeyedSubtree, OverflowBox, Stack,
+};
 
 /// Window sizes include `WINDOW_INSET` around the visible pill.
 pub(crate) const IDLE: Size = window_size(44.0, 10.0);
@@ -12,6 +16,9 @@ const HANDS_FREE: Size = window_size(112.0, 28.0);
 const SETUP: Size = window_size(212.0, 36.0);
 const DOWNLOAD: Size = window_size(212.0, 36.0);
 const MESSAGE: Size = window_size(280.0, 44.0);
+
+/// Large enough for every pill.
+pub(crate) const LARGEST: Size = MESSAGE;
 
 const MENU_BUTTON: f32 = 28.0;
 const MENU_ICON: f32 = 18.0;
@@ -24,10 +31,131 @@ const CONTROL_RADIUS: f32 = 6.0;
 const BAR_WIDTH: f32 = 2.5;
 const BAR_HEIGHT: f32 = 16.0;
 
+/// How long the pill takes to change its shape, and its content to fade.
+const RESHAPE: Duration = Duration::from_millis(220);
+const FADE: Duration = Duration::from_millis(140);
+
 const fn window_size(width: f32, height: f32) -> Size {
     Size {
         width: width + WINDOW_INSET * 2.0,
         height: height + WINDOW_INSET * 2.0,
+    }
+}
+
+/// Gives the pill room to change its shape. The window grows before the pill
+/// does, and shrinks only once the pill has.
+#[derive(Clone)]
+pub(crate) struct Room {
+    shown: Rc<RefCell<Option<Pill>>>,
+    /// Whether the last pill was just drawn once more.
+    refreshed: Signal<bool>,
+    refreshing: Rc<Cell<bool>>,
+    target: Rc<Cell<Option<Size>>>,
+    size: Rc<Cell<Size>>,
+    changes: Rc<Cell<u64>>,
+    /// The last change whose animation has ended.
+    settled: Signal<u64>,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self {
+            shown: Default::default(),
+            refreshed: Signal::new(false),
+            refreshing: Default::default(),
+            target: Default::default(),
+            size: Rc::new(Cell::new(IDLE)),
+            changes: Default::default(),
+            settled: Signal::new(0),
+        }
+    }
+}
+
+impl Room {
+    /// The pill to draw now. Animations count from the last drawn frame, which
+    /// may be long ago. So the last pill is drawn once more before it changes.
+    pub(crate) fn present(&self, pill: Pill, motion: &Motion) -> Pill {
+        let refreshed = self.refreshed.get();
+        let changes = self
+            .shown
+            .borrow()
+            .as_ref()
+            .filter(|shown| shown.name() != pill.name())
+            .cloned();
+        if let Some(shown) = changes
+            && !refreshed
+            && !motion.is_reduced()
+        {
+            if self.refreshing.get() {
+                return shown;
+            }
+            let room = self.clone();
+            let scheduled = motion.after(Duration::ZERO, move || {
+                room.refreshing.set(false);
+                room.refreshed.set(true);
+            });
+            if scheduled.is_some() {
+                self.refreshing.set(true);
+                return shown;
+            }
+        }
+        if refreshed {
+            let refreshed = self.refreshed.clone();
+            motion.after(Duration::ZERO, move || {
+                refreshed.set(false);
+            });
+        }
+        self.shown.replace(Some(pill.clone()));
+        pill
+    }
+
+    /// The window size for a pill of the size `target`.
+    pub(crate) fn follow(&self, target: Size, motion: &Motion) -> Size {
+        // Builds again once the animation has ended.
+        self.settled.get();
+        let previous = self.target.replace(Some(target));
+        if previous == Some(target) {
+            return self.size.get();
+        }
+        let change = self.changes.get().wrapping_add(1);
+        self.changes.set(change);
+        let room = self.clone();
+        let scheduled = previous.is_some()
+            && !motion.is_reduced()
+            && motion
+                .after(RESHAPE + Duration::from_millis(40), move || {
+                    if room.changes.get() == change {
+                        room.size.set(target);
+                        room.settled.set(change);
+                    }
+                })
+                .is_some();
+        self.size.set(if scheduled {
+            let size = self.size.get();
+            Size {
+                width: size.width.max(target.width),
+                height: size.height.max(target.height),
+            }
+        } else {
+            target
+        });
+        self.size.get()
+    }
+
+    /// The next pill appears at once, without growing out of the last one.
+    pub(crate) fn leave(&self) {
+        self.shown.replace(None);
+        self.target.set(None);
+        self.changes.set(self.changes.get().wrapping_add(1));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shows(&self, pill: &Pill) -> bool {
+        self.shown.borrow().as_ref() == Some(pill)
+    }
+
+    pub(crate) fn size(&self) -> Size {
+        self.size.get()
     }
 }
 
@@ -108,6 +236,19 @@ impl Pill {
         }
     }
 
+    /// Content with another name fades in. Content with the same name updates.
+    fn name(&self) -> &str {
+        match self {
+            Self::Idle => "idle",
+            Self::Menu => "menu",
+            Self::Listening { hands_free: true } => "hands-free",
+            Self::Listening { hands_free: false } | Self::Working => "bars",
+            Self::Setup => "setup",
+            Self::Downloading(_) => "download",
+            Self::Message { text, .. } => text,
+        }
+    }
+
     /// What a screen reader says when the indicator changes.
     fn announcement(&self) -> String {
         match self {
@@ -126,33 +267,83 @@ pub(crate) fn view(window: UiWindow, pill: Pill) -> Widget {
     let p = Palette::dark();
     let state = window.state.clone();
     let size = pill.size();
-    let height = size.height - WINDOW_INSET * 2.0;
+    let room = state.room.size();
+    let inner = Size {
+        width: size.width - WINDOW_INSET * 2.0,
+        height: size.height - WINDOW_INSET * 2.0,
+    };
     let announcement = pill.announcement();
     let (border, radius) = if pill == Pill::Idle {
         (Color::rgba(255, 255, 255, 110), IDLE_RADIUS)
     } else {
         (Color::rgba(255, 255, 255, 40), RADIUS)
     };
-    let bar = Container::new()
-        .width(size.width - WINDOW_INSET * 2.0)
-        .height(height)
-        .alignment(Alignment::CENTER)
+    let (reshape, fade) = if state.motion.is_reduced() {
+        (Duration::ZERO, Duration::ZERO)
+    } else {
+        (RESHAPE, FADE)
+    };
+    let name = ValueKey::new(pill.name().to_owned());
+    let content = KeyedSubtree::new(
+        name,
+        Container::new()
+            .width(inner.width)
+            .height(inner.height)
+            .alignment(Alignment::CENTER)
+            .child(content(&window, pill, p)),
+    );
+    let content = AnimatedSwitcher::new(fade, Some(content.into()))
+        .switch_in_curve(Curve::EaseOut)
+        .layout_builder(|current, previous| {
+            // Buttons that are fading out must not take another click.
+            let layer = |child: Widget, ignoring| -> Widget {
+                let key = child.key().cloned();
+                let layer = IgnorePointer::new(child).ignoring(ignoring).into();
+                match key {
+                    Some(key) => KeyedSubtree::new(key, layer).into(),
+                    None => layer,
+                }
+            };
+            Stack::new(
+                previous
+                    .into_iter()
+                    .map(|child| layer(child, true))
+                    .chain(current.map(|child| layer(child, false)))
+                    .collect::<Vec<_>>(),
+            )
+            .alignment(Alignment::CENTER)
+            .into()
+        });
+    // Content keeps its final layout while the pill opens around it.
+    let content = ClipRRect::new(
+        BorderRadius::circular(radius),
+        OverflowBox::new(content)
+            .max_width(MESSAGE.width)
+            .max_height(MESSAGE.height)
+            .alignment(Alignment::CENTER),
+    );
+    let bar = AnimatedContainer::new(reshape)
+        .curve(Curve::EaseOutCubic)
+        .width(inner.width)
+        .height(inner.height)
         .decoration(
             BoxDecoration::new()
                 .color(Color::rgba(0x16, 0x17, 0x16, 245))
                 .border(Border::new(BORDER, border))
                 .border_radius(BorderRadius::circular(radius)),
         )
-        .child(content(&window, pill, p));
+        .child(content);
 
     let enter = state.clone();
     let drag = window.clone();
     MouseRegion::new(
         GestureDetector::new(
             Container::new()
-                .width(size.width)
-                .height(size.height)
+                .width(room.width)
+                .height(room.height)
                 .padding(EdgeInsets::all(WINDOW_INSET))
+                // The window stands on the middle of its bottom edge.
+                .alignment(Alignment::BOTTOM_CENTER)
                 .child(Semantics::new(bar).label(announcement).live_region(true)),
         )
         .behavior(HitTestBehavior::Opaque)

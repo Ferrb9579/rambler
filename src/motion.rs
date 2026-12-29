@@ -141,6 +141,8 @@ pub struct Motion {
     copy_generation: Rc<Cell<u64>>,
     /// The height of each bar, from 0 to 1.
     pub levels: Signal<[f32; BARS]>,
+    /// How loud the voice is right now, from 0 to 1.
+    pub voice: Rc<Cell<fn() -> f32>>,
     activity: Rc<Cell<Phase>>,
     activity_task: Rc<RefCell<Option<TaskHandle>>>,
     pub page_opacity: OpacityController,
@@ -161,6 +163,7 @@ impl Default for Motion {
             copy_tasks: Default::default(),
             copy_generation: Default::default(),
             levels: Signal::new([0.0; BARS]),
+            voice: Rc::new(Cell::new(rambler::audio::level)),
             activity: Rc::new(Cell::new(Phase::Ready)),
             activity_task: Default::default(),
             page_opacity: Default::default(),
@@ -202,6 +205,11 @@ impl Motion {
             *self.activity_task.borrow_mut() =
                 self.after(Duration::ZERO, move || motion.move_bars(0));
         }
+    }
+
+    /// Whether the user asked their system for less motion.
+    pub fn is_reduced(&self) -> bool {
+        self.reduced.get()
     }
 
     /// Runs `job` on a blocking thread, then `done` on the UI thread.
@@ -411,7 +419,7 @@ impl Motion {
                     levels[middle + distance] = level;
                     levels[middle - distance] = level;
                 }
-                levels[middle] = rambler::audio::level();
+                levels[middle] = self.voice.get()();
                 levels
             }
             Phase::Processing if self.reduced.get() => [0.3; BARS],

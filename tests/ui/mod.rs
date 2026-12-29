@@ -172,7 +172,10 @@ fn setup_comes_first_until_the_models_are_installed() {
 
 #[test]
 fn dragging_the_indicator_moves_the_native_window() {
-    let mut app = create_application(pointed_at(), Icons::load(), RecordingController::start());
+    let state = pointed_at();
+    let mut app = create_application(state.clone(), Icons::load(), RecordingController::start());
+    let ready = state.motion.ready.clone();
+    run_until(&mut app, pill::MENU, |_| ready.get());
     frame(&mut app, pill::MENU);
     app.take_native_window_commands();
     let simulation = app.simulation();
@@ -225,8 +228,7 @@ fn point_at_indicator(app: &mut Application, state: &State) {
             .unwrap();
     });
     assert_eq!(Pill::of(state), Pill::Menu);
-    frame(app, pill::MENU);
-    app.process_runtime_work();
+    run_until(app, pill::MENU, |_| state.room.shows(&Pill::Menu));
     frame(app, pill::MENU);
 }
 
@@ -250,4 +252,56 @@ fn a_click_survives_the_moving_bars() {
     mouse(&mut app, move |app| app.mouse().up(cancel).unwrap());
     app.process_runtime_work();
     assert_eq!(state.motion.copy_phase.get(), CopyPhase::Idle);
+}
+
+/// Runs frames of one size until `done`.
+fn run_until(app: &mut Application, size: Size, mut done: impl FnMut(&mut Application) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done(app) {
+        assert!(Instant::now() < deadline, "nothing happened");
+        app.process_runtime_work();
+        metrics(app, size);
+        app.run_window_frame_at(
+            app.primary_window(),
+            Constraints::tight(size),
+            Instant::now(),
+        )
+        .expect("UI frame");
+        std::thread::park_timeout(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn the_window_shrinks_only_after_the_pill() {
+    let state = pointed_at();
+    let mut app = create_application(state.clone(), Icons::load(), RecordingController::start());
+    let ready = state.motion.ready.clone();
+    run_until(&mut app, pill::MENU, |_| ready.get());
+    app.take_native_window_commands();
+
+    let left = Instant::now();
+    state.hovered.set(false);
+    run_until(&mut app, pill::MENU, |app| asks_for_size(app, pill::IDLE));
+    assert!(left.elapsed() >= Duration::from_millis(220));
+}
+
+#[test]
+fn a_button_that_fades_out_takes_no_clicks() {
+    let state = pointed_at();
+    apply_event(RecordingEvent::Started { hands_free: true }, &state);
+    let mut app = create_application(state.clone(), Icons::load(), RecordingController::start());
+    let size = Pill::of(&state).size();
+    let ready = state.motion.ready.clone();
+    run_until(&mut app, size, |_| ready.get());
+    let cancel = Offset::new(18.0, 18.0);
+    mouse(&mut app, move |app| app.mouse().move_to(cancel).unwrap());
+
+    apply_event(RecordingEvent::Phase(Phase::Processing), &state);
+    let changed = state.room.clone();
+    run_until(&mut app, size, |_| changed.shows(&Pill::Working));
+    // Clicking a button resets the copy feedback.
+    state.motion.copy_phase.set(CopyPhase::Success);
+    mouse(&mut app, move |app| app.click_at(cancel).unwrap());
+    app.process_runtime_work();
+    assert_eq!(state.motion.copy_phase.get(), CopyPhase::Success);
 }

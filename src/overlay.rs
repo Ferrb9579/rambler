@@ -1,11 +1,16 @@
 //! Keeps the indicator from taking focus away from the app being typed in.
 
-/// A passive window never becomes active when clicked. A hidden taskbar button
-/// also hides it from Alt+Tab. Returns false while there is no visible window.
-#[cfg(windows)]
-pub(crate) fn set_passive(passive: bool, taskbar_button: bool) -> bool {
-    use std::sync::atomic::{AtomicBool, Ordering};
+use incular::prelude::Size;
 
+/// Whether part of a window can be switched off, as `area` below does.
+pub(crate) const CAN_LIMIT_AREA: bool = cfg!(windows);
+
+/// A passive window never becomes active when clicked. A hidden taskbar button
+/// also hides it from Alt+Tab. `area` limits the window to the size given
+/// first, on the middle of its bottom edge; the second is its full size.
+/// Returns false while there is no visible window.
+#[cfg(windows)]
+pub(crate) fn set_passive(passive: bool, taskbar_button: bool, area: Option<(Size, Size)>) -> bool {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -14,19 +19,25 @@ pub(crate) fn set_passive(passive: bool, taskbar_button: bool) -> bool {
         WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
-    static FOUND: AtomicBool = AtomicBool::new(false);
     const TASKBAR: u32 = WS_EX_APPWINDOW | WS_EX_TOOLWINDOW;
 
+    struct Wanted {
+        style: u32,
+        area: Option<(Size, Size)>,
+        found: bool,
+    }
+
     unsafe extern "system" fn apply(window: HWND, wanted: LPARAM) -> i32 {
-        let wanted = wanted as u32;
-        // SAFETY: the system passes a live window of this thread.
+        // SAFETY: `wanted` points to a value that outlives the enumeration, and
+        // the system passes a live window of this thread.
         unsafe {
+            let wanted = &mut *(wanted as *mut Wanted);
             let current = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
             // The window system keeps an invisible helper window that counts as
             // visible but lets every click through.
             if IsWindowVisible(window) != 0 && current & WS_EX_TRANSPARENT == 0 {
-                FOUND.store(true, Ordering::Relaxed);
-                let next = (current & !(TASKBAR | WS_EX_NOACTIVATE)) | wanted;
+                wanted.found = true;
+                let next = (current & !(TASKBAR | WS_EX_NOACTIVATE)) | wanted.style;
                 // The taskbar notices a change only when the window reappears.
                 let reappear = (current ^ next) & TASKBAR != 0;
                 if reappear {
@@ -35,6 +46,7 @@ pub(crate) fn set_passive(passive: bool, taskbar_button: bool) -> bool {
                 if next != current {
                     SetWindowLongPtrW(window, GWL_EXSTYLE, next as isize);
                 }
+                limit_area(window, wanted.area);
                 if reappear {
                     ShowWindow(window, SW_SHOWNOACTIVATE);
                 }
@@ -43,24 +55,82 @@ pub(crate) fn set_passive(passive: bool, taskbar_button: bool) -> bool {
         1
     }
 
-    let mut wanted = if taskbar_button {
+    let mut style = if taskbar_button {
         WS_EX_APPWINDOW
     } else {
         WS_EX_TOOLWINDOW
     };
     if passive {
-        wanted |= WS_EX_NOACTIVATE;
+        style |= WS_EX_NOACTIVATE;
     }
-    FOUND.store(false, Ordering::Relaxed);
-    // SAFETY: called on the UI thread; `apply` only gets a plain number.
+    let mut wanted = Wanted {
+        style,
+        area,
+        found: false,
+    };
+    // SAFETY: called on the UI thread, and `wanted` outlives the call.
     unsafe {
-        EnumThreadWindows(GetCurrentThreadId(), Some(apply), wanted as LPARAM);
+        EnumThreadWindows(GetCurrentThreadId(), Some(apply), &raw mut wanted as LPARAM);
     }
-    FOUND.load(Ordering::Relaxed)
+    wanted.found
+}
+
+#[cfg(windows)]
+fn limit_area(window: windows_sys::Win32::Foundation::HWND, area: Option<(Size, Size)>) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateRectRgn, DeleteObject, GetWindowRgnBox, RGN_ERROR, SetWindowRgn,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    // SAFETY: the window is alive, and both rectangles outlive the calls.
+    unsafe {
+        let mut current = RECT::default();
+        let is_limited = GetWindowRgnBox(window, &mut current) != RGN_ERROR;
+        let mut outer = RECT::default();
+        GetWindowRect(window, &mut outer);
+        let (width, height) = (outer.right - outer.left, outer.bottom - outer.top);
+        let wanted = area.and_then(|(size, full)| {
+            let scale = width as f32 / full.width;
+            // Until the window has its full size, all of it stays on.
+            if (height as f32 - full.height * scale).abs() > 2.0 {
+                return None;
+            }
+            let side = ((full.width - size.width) / 2.0 * scale).floor() as i32;
+            Some(RECT {
+                left: side,
+                top: height - (size.height * scale).ceil() as i32,
+                right: width - side,
+                bottom: height,
+            })
+        });
+        match wanted {
+            Some(area) => {
+                let same = is_limited
+                    && (area.left, area.top, area.right, area.bottom)
+                        == (current.left, current.top, current.right, current.bottom);
+                if !same {
+                    let region = CreateRectRgn(area.left, area.top, area.right, area.bottom);
+                    // The window owns the region once it has been set.
+                    if SetWindowRgn(window, region, 1) == 0 {
+                        DeleteObject(region);
+                    }
+                }
+            }
+            None if is_limited => {
+                SetWindowRgn(window, std::ptr::null_mut(), 1);
+            }
+            None => {}
+        }
+    }
 }
 
 #[cfg(not(windows))]
-pub(crate) fn set_passive(_passive: bool, _taskbar_button: bool) -> bool {
+pub(crate) fn set_passive(
+    _passive: bool,
+    _taskbar_button: bool,
+    _area: Option<(Size, Size)>,
+) -> bool {
     true
 }
 
