@@ -33,6 +33,7 @@ struct QwenRecognizer {
 
 impl QwenRecognizer {
     fn load(assets_dir: &Path, vocabulary: &Vocabulary) -> Result<Self> {
+        check_cpu()?;
         configure_blas();
         qwen_asr::kernels::set_threads(asr_cpu_threads());
         if profiling_enabled() {
@@ -65,19 +66,28 @@ impl QwenRecognizer {
     }
 }
 
-// qwen-asr divides large GEMMs across its own worker pool. Letting every one
-// of those workers start another full OpenBLAS pool causes severe nested
-// oversubscription on Linux, so each BLAS call must remain single-threaded.
+// qwen-asr issues one OpenBLAS call at a time and lets OpenBLAS thread it, so
+// give OpenBLAS the same thread budget as qwen-asr's own kernels.
 #[cfg(all(feature = "qwen-blas", target_os = "linux"))]
 fn configure_blas() {
     unsafe extern "C" {
         fn openblas_set_num_threads(num_threads: i32);
     }
-    unsafe { openblas_set_num_threads(1) };
+    unsafe { openblas_set_num_threads(asr_cpu_threads() as i32) };
 }
 
 #[cfg(not(all(feature = "qwen-blas", target_os = "linux")))]
 fn configure_blas() {}
+
+/// qwen-asr's x86 kernels use these instructions without checking for them,
+/// which would end the whole app on a CPU that lacks them.
+fn check_cpu() -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+        bail!("Speech recognition needs a CPU with AVX2 and FMA (2013 or newer).");
+    }
+    Ok(())
+}
 
 impl SpeechRecognizer for QwenRecognizer {
     fn name(&self) -> &str {

@@ -21,6 +21,7 @@ pub(crate) struct Preferences {
     pub(crate) theme: ThemePreference,
     pub(crate) shortcut_enabled: bool,
     pub(crate) always_on_top: bool,
+    pub(crate) paste: bool,
 }
 
 impl Default for Preferences {
@@ -29,6 +30,7 @@ impl Default for Preferences {
             theme: ThemePreference::System,
             shortcut_enabled: true,
             always_on_top: true,
+            paste: true,
         }
     }
 }
@@ -108,5 +110,6 @@ mod tests {
         assert_eq!(preferences.theme, ThemePreference::Dark);
         assert!(preferences.shortcut_enabled);
         assert!(preferences.always_on_top);
+        assert!(preferences.paste);
     }
 }

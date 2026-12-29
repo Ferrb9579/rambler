@@ -1,8 +1,15 @@
+// Without this, Windows opens a console window next to the indicator.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod controller;
 mod ctrl_shortcut;
 mod model_download;
 mod motion;
+mod output;
+mod overlay;
+mod pill;
 mod preferences;
+mod startup;
 
 #[cfg(test)]
 #[path = "../tests/ui/mod.rs"]
@@ -11,16 +18,20 @@ mod ui_tests;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::mpsc::Sender,
+    sync::mpsc::{Receiver, Sender},
+    time::{Duration, Instant},
 };
 
 use incular::config::{Clip, TransparencyMode, WindowSizePolicy};
 use incular::controls::{Switch, TextArea, TextFieldStyle};
+use incular::platform::PhysicalScreenPosition;
 use incular::prelude::*;
-use incular::reactive::{Action, ActionState};
+use incular::widgets::HitTestBehavior;
 
 use controller::{Phase, RecordingCommand, RecordingController, RecordingEvent};
+use model_download::DownloadEvent;
 use motion::Motion;
+use pill::Pill;
 use preferences::{Preferences, ShortcutControl, ThemePreference};
 
 // Shared four-point spacing scale for both windows.
@@ -29,23 +40,21 @@ const SPACE_SM: f32 = 8.0;
 const SPACE_MD: f32 = 12.0;
 const SPACE_LG: f32 = 16.0;
 const WINDOW_INSET: f32 = SPACE_XS;
+const BORDER: f32 = 1.0;
 const ROUND_BUTTON: f32 = 40.0;
 const ACTION_HEIGHT: f32 = 36.0;
-const TOOLBAR_ICON: f32 = 24.0;
+/// Space between the indicator and the bottom of the screen.
+const SCREEN_MARGIN: f32 = SPACE_SM;
 const ACTION_ICON: f32 = 20.0;
-const TOOLBAR: Size = Size {
-    width: ROUND_BUTTON * 4.0 + SPACE_SM * 3.0 + SPACE_SM * 2.0 + WINDOW_INSET * 2.0,
-    height: ROUND_BUTTON + SPACE_SM * 2.0 + WINDOW_INSET * 2.0,
-};
 const SETTINGS: Size = Size {
-    width: 480.0,
-    height: 640.0,
+    width: 400.0,
+    height: 648.0,
 };
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum View {
     #[default]
-    Toolbar,
+    Pill,
     Settings,
 }
 
@@ -55,16 +64,71 @@ struct State {
     phase: Signal<Phase>,
     transcript: Signal<String>,
     error: Signal<String>,
+    /// A short hint on the indicator.
+    notice: Signal<String>,
     motion: Motion,
-    clipboard: Rc<RefCell<Option<arboard::Clipboard>>>,
+    /// Whether transcripts go to the active app. Off in tests and captures.
+    delivers: Rc<Cell<bool>>,
     preferences: Signal<Preferences>,
     shortcut: ShortcutControl,
     vocabulary: TextEditingController,
     vocabulary_status: Signal<String>,
     settings_status: Signal<String>,
     model_status: Signal<model_download::ModelStatus>,
-    download_status: Signal<String>,
-    download: Action<(), String, String>,
+    download: Signal<Download>,
+    model_check: Signal<String>,
+    hands_free: Signal<bool>,
+    hovered: Signal<bool>,
+    hover_change: Rc<Cell<u64>>,
+    window_focused: Rc<Cell<bool>>,
+    starts_with_computer: Signal<bool>,
+    placement: Placement,
+    room: pill::Room,
+}
+
+/// Where the window stands on the screen.
+#[derive(Clone, Default)]
+struct Placement {
+    /// The middle of the bottom edge, once the user has moved the window.
+    anchor: Rc<Cell<Option<PhysicalScreenPosition>>>,
+    dragged: Rc<Cell<bool>>,
+    /// The size the native window was last told to have.
+    fitted: Rc<Cell<Option<Size>>>,
+    waits_for_window: Rc<Cell<bool>>,
+    /// Resizing a window flickers. Where part of a window can be switched off,
+    /// the indicator's window keeps one size.
+    keeps_size: Rc<Cell<bool>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Download {
+    #[default]
+    Idle,
+    Running {
+        done: u64,
+        total: u64,
+    },
+    Failed(String),
+}
+
+impl Download {
+    fn fraction(&self) -> Option<f32> {
+        match *self {
+            Self::Running { done, total } if total > 0 => {
+                Some((done as f64 / total as f64).min(1.0) as f32)
+            }
+            _ => None,
+        }
+    }
+
+    fn progress(&self) -> String {
+        match *self {
+            Self::Running { done, total } if total > 0 => {
+                format!("{:.1} of {:.1} GB", done as f64 / 1e9, total as f64 / 1e9)
+            }
+            _ => "Connecting…".into(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -79,12 +143,13 @@ impl State {
     fn new() -> Self {
         let preferences = Preferences::load();
         Self {
-            view: Signal::new(View::Toolbar),
+            view: Signal::new(View::Pill),
             phase: Signal::new(Phase::Ready),
             transcript: Signal::new(String::new()),
             error: Signal::new(String::new()),
             motion: Motion::default(),
-            clipboard: Rc::new(RefCell::new(None)),
+            notice: Signal::new(String::new()),
+            delivers: Default::default(),
             shortcut: ShortcutControl::new(preferences.shortcut_enabled),
             preferences: Signal::new(preferences),
             vocabulary: TextEditingController::with_text(
@@ -93,33 +158,65 @@ impl State {
             vocabulary_status: Signal::new(String::new()),
             settings_status: Signal::new(String::new()),
             model_status: Signal::new(model_download::status().unwrap_or_default()),
-            download_status: Signal::new(String::new()),
-            download: Action::new(|()| async move {
-                tokio::task::spawn_blocking(|| {
-                    let receiver = model_download::start();
-                    let mut latest_progress = String::new();
-                    for event in receiver {
-                        match event {
-                            model_download::DownloadEvent::Progress(message) => {
-                                latest_progress = message;
-                            }
-                            model_download::DownloadEvent::Complete => {
-                                return Ok("Models installed".to_string());
-                            }
-                            model_download::DownloadEvent::Error(message) => return Err(message),
-                        }
-                    }
-                    Err(if latest_progress.is_empty() {
-                        "Download stopped unexpectedly".to_string()
-                    } else {
-                        format!("Download stopped after: {latest_progress}")
-                    })
-                })
-                .await
-                .map_err(|error| format!("Download task failed: {error}"))?
-            }),
+            download: Signal::new(Download::Idle),
+            model_check: Signal::new(String::new()),
+            hands_free: Signal::new(false),
+            hovered: Signal::new(false),
+            hover_change: Default::default(),
+            window_focused: Default::default(),
+            starts_with_computer: Signal::new(startup::starts_with_computer()),
+            placement: Placement::default(),
+            room: Default::default(),
         }
     }
+
+    /// The window size while the indicator is showing.
+    fn pill_window(&self) -> Size {
+        if self.placement.keeps_size.get() {
+            pill::LARGEST
+        } else {
+            self.room.size()
+        }
+    }
+
+    /// Shows a problem on the indicator for a while.
+    fn fail(&self, message: String) {
+        self.error.set(message.clone());
+        clear_later(self, self.error.clone(), message);
+    }
+
+    fn notify(&self, message: String) {
+        self.notice.set(message.clone());
+        clear_later(self, self.notice.clone(), message);
+    }
+}
+
+/// Applies the native style that keeps focus in the user's app. Showing the
+/// window resets the style, so this waits until the window is visible.
+fn keep_passive(state: &State) {
+    let applied = overlay::set_passive(
+        state.view.get() == View::Pill,
+        // Without a taskbar button, a covered window could not be found.
+        !state.preferences.get().always_on_top,
+        // The rest of the window lets clicks through to the app below.
+        (state.view.get() == View::Pill && state.placement.keeps_size.get())
+            .then(|| (state.room.size(), pill::LARGEST)),
+    );
+    if !applied && !state.placement.waits_for_window.replace(true) {
+        let next = state.clone();
+        state.motion.after(Duration::from_millis(50), move || {
+            next.placement.waits_for_window.set(false);
+            keep_passive(&next);
+        });
+    }
+}
+
+fn clear_later(state: &State, signal: Signal<String>, message: String) {
+    state.motion.after(Duration::from_secs(6), move || {
+        if signal.get_untracked() == message {
+            signal.set(String::new());
+        }
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -127,7 +224,6 @@ struct Palette {
     text: Color,
     muted: Color,
     surface: Color,
-    raised: Color,
     soft: Color,
     strong: Color,
     border: Color,
@@ -145,7 +241,6 @@ impl Palette {
             text: rgb(0x17, 0x18, 0x17),
             muted: rgb(0x6f, 0x71, 0x6f),
             surface: Color::WHITE,
-            raised: Color::WHITE,
             soft: rgb(0xf2, 0xf3, 0xf2),
             strong: rgb(0xe8, 0xe9, 0xe8),
             border: Color::rgba(0, 0, 0, 23),
@@ -163,7 +258,6 @@ impl Palette {
             text: rgb(0xf1, 0xf3, 0xf1),
             muted: rgb(0xa7, 0xaa, 0xa7),
             surface: rgb(0x20, 0x22, 0x20),
-            raised: rgb(0x29, 0x2b, 0x29),
             soft: rgb(0x2d, 0x30, 0x2d),
             strong: rgb(0x35, 0x38, 0x35),
             border: Color::rgba(255, 255, 255, 28),
@@ -231,22 +325,14 @@ fn tint(bytes: &'static [u8], color: [u8; 3]) -> ImageHandle {
 
 #[derive(Clone)]
 struct Icons {
-    drag: ThemedIcon,
     copy: ThemedIcon,
     check: ThemedIcon,
+    done: ThemedIcon,
     mic: ThemedIcon,
-    stop: ThemedIcon,
     settings: ThemedIcon,
     close: ThemedIcon,
-    hourglass: ThemedIcon,
-    subject: ThemedIcon,
     download: ThemedIcon,
-    info: ThemedIcon,
-    save: ThemedIcon,
-    keyboard: ThemedIcon,
-    palette: ThemedIcon,
     back: ThemedIcon,
-    refresh: ThemedIcon,
 }
 
 impl Icons {
@@ -261,46 +347,51 @@ impl Icons {
             };
         }
         Self {
-            drag: icon!("drag_indicator"),
             copy: icon!("content_copy"),
             check: ThemedIcon::with_colors(
                 include_bytes!("../assets/icons/rounded/check.png"),
                 [39, 124, 67],
                 [123, 213, 152],
             ),
+            done: icon!("check"),
             mic: icon!("mic"),
-            stop: icon!("stop"),
             settings: icon!("settings"),
             close: icon!("close"),
-            hourglass: icon!("hourglass_empty"),
-            subject: icon!("notes"),
             download: icon!("download"),
-            info: icon!("info"),
-            save: icon!("save"),
-            keyboard: icon!("keyboard"),
-            palette: icon!("palette"),
             back: icon!("arrow_back"),
-            refresh: icon!("refresh"),
         }
     }
 }
 
 fn main() {
+    startup::use_parent_terminal();
+    if std::env::var_os("RAMBLER_CAPTURE").is_none() && !startup::is_only_copy() {
+        eprintln!("Rambler is already running.");
+        return;
+    }
     let state = State::new();
     let icons = Icons::load();
     let controller = RecordingController::start();
     ctrl_shortcut::start(controller.commands(), state.shortcut.clone());
     let app = create_application(state.clone(), icons, controller);
+    if std::env::var_os("RAMBLER_CAPTURE").is_none() {
+        state.delivers.set(true);
+        state.placement.keeps_size.set(overlay::CAN_LIMIT_AREA);
+        if state.preferences.get().paste {
+            output::prepare();
+        }
+    }
     // Visual QA uses the same success animation without changing the clipboard
     // or loading either model.
     if std::env::var_os("RAMBLER_CAPTURE").is_some()
         && std::env::var_os("RAMBLER_CAPTURE_COPY").is_some()
     {
         state.transcript.set("Copy animation preview".into());
+        state.hovered.set(true);
         let motion = state.motion.clone();
         app.spawn_into(
             async {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
             },
             move |result, _| {
                 if result.is_ok() {
@@ -309,7 +400,8 @@ fn main() {
             },
         );
     }
-    spawn_capture_if_requested(app.simulation());
+    show_requested_state(&state);
+    spawn_capture_if_requested(app.simulation(), Pill::of(&state).size());
     incular::run(app).expect("native Rambler application");
 }
 
@@ -320,7 +412,7 @@ fn create_application(state: State, icons: Icons, controller: RecordingControlle
     let window_commands = controller.commands();
     let window_handle = handle_slot.clone();
     let app = Application::new_with_options(
-        window_options(TOOLBAR, state.preferences.get().always_on_top),
+        window_options(pill::IDLE, state.preferences.get().always_on_top),
         move |cx| {
             if !started.replace(true) {
                 listen(cx, controller.clone(), window_state.clone());
@@ -348,8 +440,8 @@ fn window_options(size: Size, always_on_top: bool) -> WindowOptions {
         initial_logical_size: size,
         minimum_logical_size: Some(size),
         maximum_logical_size: Some(size),
-        // Retained content owns the two fixed page sizes. This also reconciles
-        // late native configure events during rapid toolbar/settings changes.
+        // Retained content owns the fixed sizes. This also reconciles late
+        // native configure events when the size changes quickly.
         size_policy: WindowSizePolicy::Content,
         resizable: true,
         decorations: false,
@@ -394,20 +486,104 @@ fn listen_again(runtime: &mut Runtime, controller: RecordingController, state: S
 
 fn apply_event(event: RecordingEvent, state: &State) {
     match event {
+        RecordingEvent::Started { hands_free } => {
+            state.motion.reset_copy();
+            state.error.set(String::new());
+            state.notice.set(String::new());
+            state.hands_free.set(hands_free);
+            state.phase.set(Phase::Recording);
+        }
         RecordingEvent::Phase(value) => {
-            if value == Phase::Recording {
-                state.motion.reset_copy();
-            }
             state.phase.set(value);
         }
         RecordingEvent::Transcript(value) => {
-            state.transcript.set(value);
+            state.transcript.set(value.clone());
             state.motion.reset_copy();
+            if state.delivers.get() {
+                deliver(state, value);
+            }
         }
-        RecordingEvent::Error(value) => {
-            state.error.set(value);
-        }
+        RecordingEvent::Error(value) => state.fail(value),
     }
+}
+
+/// Hands a transcript to the app the user is working in.
+fn deliver(state: &State, text: String) {
+    // On some systems clicking the indicator focuses it. Pasting would then go
+    // nowhere, so leave the text ready to be pasted by hand.
+    let paste = state.preferences.get().paste
+        && !(state.window_focused.get() && state.view.get() == View::Pill);
+    let done = state.clone();
+    state.motion.background(
+        move || {
+            if paste {
+                output::paste(&text)
+                    .map(|()| true)
+                    .inspect_err(|error| eprintln!("Could not paste: {error}"))
+                    .or(Ok(false))
+            } else {
+                output::copy(&text).map(|()| false)
+            }
+        },
+        move |result: Result<bool, String>, _| match result {
+            Ok(true) => {}
+            Ok(false) => done.notify(format!("Copied. Press {} to paste it.", output::PASTE_KEYS)),
+            Err(error) => done.fail(error),
+        },
+    );
+}
+
+fn start_download(state: &State) {
+    if matches!(state.download.get(), Download::Running { .. }) {
+        return;
+    }
+    state.error.set(String::new());
+    state.download.set(Download::Running { done: 0, total: 0 });
+    let events = model_download::start();
+    let state = state.clone();
+    state.motion.clone().background(
+        move || (events.recv().ok(), events),
+        move |(event, events), runtime| follow_download(runtime, event, events, state),
+    );
+}
+
+fn follow_download(
+    runtime: &mut Runtime,
+    event: Option<DownloadEvent>,
+    events: Receiver<DownloadEvent>,
+    state: State,
+) {
+    match event {
+        Some(DownloadEvent::Progress { done, total }) => {
+            state.download.set(Download::Running { done, total });
+            runtime.spawn_blocking(
+                move || (events.recv().ok(), events),
+                move |result, runtime| match result {
+                    Ok((event, events)) => follow_download(runtime, event, events, state),
+                    Err(_) => finish_download(&state, Some("The download stopped.".into())),
+                },
+            );
+        }
+        Some(DownloadEvent::Complete) => {
+            finish_download(&state, None);
+            state.notify(if state.preferences.get().shortcut_enabled {
+                "Ready. Tap Ctrl, then hold it while you speak.".into()
+            } else {
+                "Ready. Point here and click the microphone.".into()
+            });
+        }
+        Some(DownloadEvent::Error(error)) => finish_download(&state, Some(error)),
+        None => finish_download(&state, Some("The download stopped.".into())),
+    }
+}
+
+fn finish_download(state: &State, error: Option<String>) {
+    state
+        .model_status
+        .set(model_download::status().unwrap_or_default());
+    state
+        .download
+        .set(error.map_or(Download::Idle, Download::Failed));
 }
 
 fn build(
@@ -418,6 +594,7 @@ fn build(
     handle: Rc<RefCell<Option<WindowHandle>>>,
 ) -> Widget {
     state.motion.bind(cx, state.phase.get());
+    state.window_focused.set(cx.window_focused());
     let preference = state.preferences.get().theme;
     let palette = match preference {
         ThemePreference::Light => Palette::light(),
@@ -432,30 +609,45 @@ fn build(
         commands,
     };
     let view = window.state.view.get();
+    let mut pill = Pill::of(&window.state);
     let expected = match view {
-        View::Toolbar => TOOLBAR,
-        View::Settings => SETTINGS,
+        View::Pill => {
+            pill = window.state.room.present(pill, &window.state.motion);
+            window.state.room.follow(pill.size(), &window.state.motion);
+            window.state.pill_window()
+        }
+        View::Settings => {
+            window.state.room.leave();
+            SETTINGS
+        }
     };
+    keep_passive(&window.state);
     let viewport = cx.viewport();
     let tolerance = 1.0 / cx.scale_factor() as f32;
-    if (viewport.width - expected.width).abs() > tolerance
-        || (viewport.height - expected.height).abs() > tolerance
-    {
-        // A late compositor configure may restore the preceding page's size.
-        // Reconcile after this build, accepting one physical pixel of rounding.
+    let resized = (viewport.width - expected.width).abs() > tolerance
+        || (viewport.height - expected.height).abs() > tolerance;
+    if resized || window.state.placement.fitted.get() != Some(expected) {
+        // The content decides the size, and a late compositor configure may
+        // restore an earlier one. Reconcile after this build, accepting one
+        // physical pixel of rounding.
         let reconcile = window.clone();
         cx.spawn_into(async {}, move |result, _| {
-            if result.is_ok() && reconcile.state.view.get() == view {
-                reconcile.show(view);
+            if result.is_ok() {
+                reconcile.fit();
             }
         });
     }
     let page_opacity = window.state.motion.page_opacity.clone();
     let content = match view {
         View::Settings => settings(window, palette),
-        View::Toolbar => toolbar(window, palette),
+        View::Pill => pill::view(window, pill),
     };
-    FadeTransition::new(page_opacity, content).into()
+    // Incular does not assume a text direction, and Rambler's UI is English only.
+    Directionality::new(
+        TextDirection::Ltr,
+        FadeTransition::new(page_opacity, content),
+    )
+    .into()
 }
 
 fn system_prefers_dark(cx: &BuildContext) -> bool {
@@ -486,127 +678,41 @@ fn system_prefers_dark(cx: &BuildContext) -> bool {
     }
 }
 
-fn toolbar(window: UiWindow, p: Palette) -> Widget {
-    let state = window.state.clone();
-    let icons = window.icons.clone();
-    let commands = window.commands.clone();
-    let phase = state.phase.get();
-    let has_text = !state.transcript.get().is_empty();
-    let copy_state = state.clone();
-    let record_state = state.clone();
-    let settings_window = window.clone();
-    let copied = state.motion.copy_phase.get().shows_check();
-
-    let drag: Widget = WindowDragRegion::new(
-        Container::new()
-            .width(ROUND_BUTTON)
-            .height(ROUND_BUTTON)
-            .alignment(Alignment::CENTER)
-            .child(icons.drag.widget(p, TOOLBAR_ICON)),
-    )
-    .into();
-    let copy = round_button(
-        "Copy transcript",
-        &state.motion,
-        state.motion.copy_icon.widget(if copied {
-            icons.check.widget(p, TOOLBAR_ICON)
-        } else {
-            icons.copy.widget(p, TOOLBAR_ICON)
-        }),
-        if copied { p.success_soft } else { p.soft },
-        has_text && state.motion.ready.get(),
-        move || {
-            let text = copy_state.transcript.get();
-            if text.is_empty() {
-                return;
-            }
-            let mut clipboard = copy_state.clipboard.borrow_mut();
-            let result = (|| {
-                if clipboard.is_none() {
-                    *clipboard = Some(arboard::Clipboard::new()?);
-                }
-                clipboard
-                    .as_mut()
-                    .expect("clipboard initialized")
-                    .set_text(text)
-            })();
-            match result {
-                Ok(()) => copy_state.motion.copied(),
-                Err(error) => {
-                    copy_state.motion.reset_copy();
-                    copy_state.error.set(format!("Could not copy: {error}"));
-                }
-            };
-        },
-    );
-    let record = round_button(
-        "Record",
-        &state.motion,
-        state.motion.record_icon.widget(
-            RotationTransition::new(
-                state.motion.processing_turn.clone(),
-                match phase {
-                    Phase::Ready => icons.mic.on_accent(p, TOOLBAR_ICON),
-                    Phase::Recording => icons.stop.on_accent(p, TOOLBAR_ICON),
-                    Phase::Processing => icons.hourglass.widget(p, TOOLBAR_ICON),
-                },
-            )
-            .into(),
-        ),
-        match phase {
-            Phase::Ready => p.accent,
-            Phase::Recording => p.danger,
-            Phase::Processing => p.strong,
-        },
-        phase != Phase::Processing,
-        move || {
-            record_state.motion.reset_copy();
-            record_state.error.set(String::new());
-            if commands.send(RecordingCommand::Toggle).is_err() {
-                record_state
-                    .error
-                    .set("The recording controller stopped unexpectedly.".into());
-            }
-        },
-    );
-    let record = ScaleTransition::new(state.motion.record_pulse.clone(), record).into();
-    let settings = Semantics::new(round_button(
-        "Settings",
-        &state.motion,
-        icons.settings.widget(p, TOOLBAR_ICON),
-        p.surface,
-        true,
-        move || {
-            settings_window.show(View::Settings);
-        },
-    ))
-    .button(true)
-    .label("Settings")
-    .enabled(true)
-    .into();
-    let bar = Container::new()
-        .width(TOOLBAR.width - WINDOW_INSET * 2.0)
-        .height(TOOLBAR.height - WINDOW_INSET * 2.0)
-        .padding(EdgeInsets::all(SPACE_SM))
-        .decoration(
+fn progress_bar(fraction: f32, p: Palette) -> Widget {
+    let bar = |color, child: Option<Widget>| {
+        let bar = Container::new().height(SPACE_XS).decoration(
             BoxDecoration::new()
-                .color(p.surface)
-                .border(Border::new(1.0, p.border))
-                .border_radius(BorderRadius::circular(
-                    (TOOLBAR.height - WINDOW_INSET * 2.0) / 2.0,
-                )),
-        )
-        .child(
-            Row::new([drag, copy, record, settings])
-                .spacing(SPACE_SM)
-                .cross_axis_alignment(CrossAxisAlignment::Center),
+                .color(color)
+                .border_radius(BorderRadius::circular(SPACE_XS / 2.0)),
         );
+        match child {
+            Some(child) => bar.child(child),
+            None => bar,
+        }
+    };
+    let filled = FractionallySizedBox::new(bar(p.accent, None))
+        .width_factor(fraction.clamp(0.02, 1.0))
+        .alignment(Alignment::CENTER_LEFT);
+    bar(p.strong, Some(filled.into())).into()
+}
 
-    Container::new()
-        .width(TOOLBAR.width)
-        .height(TOOLBAR.height)
-        .padding(EdgeInsets::all(WINDOW_INSET))
-        .child(bar)
+/// Text that ends in an ellipsis when it needs more than `lines` lines.
+fn label(
+    value: impl Into<String>,
+    size: f32,
+    color: Color,
+    weight: FontWeight,
+    lines: usize,
+) -> Widget {
+    Text::new(value)
+        .style(
+            TextStyle::new()
+                .font_size(size)
+                .font_weight(weight)
+                .color(color),
+        )
+        .max_lines(Some(lines))
+        .overflow(TextOverflow::Ellipsis)
         .into()
 }
 
@@ -617,240 +723,74 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
     let back = Semantics::new(round_button(
         "Back",
         &state.motion,
-        icons.back.widget(p, TOOLBAR_ICON),
-        p.soft,
+        icons.back.widget(p, ACTION_ICON),
+        p.surface,
         true,
         move || {
-            back_window.show(View::Toolbar);
+            back_window.show(View::Pill);
         },
     ))
     .button(true)
     .label("Back")
     .enabled(true)
     .into();
+    let quit_window = window.clone();
+    let quit = action_button(None, "Quit", p, false, true, &state.motion, move || {
+        if let Some(handle) = quit_window.handle.borrow().as_ref()
+            && let Err(error) = handle.close()
+        {
+            quit_window
+                .state
+                .fail(format!("Could not close Rambler: {error}"));
+        }
+    });
     let header = Container::new()
-        .height(80.0)
-        .padding(EdgeInsets::symmetric(SPACE_LG, 0.0))
+        .height(56.0)
+        .padding(EdgeInsets::symmetric(SPACE_SM, 0.0))
         .child(
             Row::new([
                 back,
-                Expanded::new(
-                    Column::new([
-                        text("Settings", 19.0, p.text, FontWeight::W700),
-                        text(
-                            "Rambler runs entirely on this computer",
-                            12.0,
-                            p.muted,
-                            FontWeight::W400,
-                        ),
-                    ])
-                    .spacing(SPACE_XS)
-                    .main_axis_size(MainAxisSize::Min)
-                    .cross_axis_alignment(CrossAxisAlignment::Start),
-                )
-                .into(),
-                action_button(
-                    icons.close.widget(p, ACTION_ICON),
-                    "Quit",
-                    p,
-                    false,
-                    true,
-                    &state.motion,
-                    {
-                        let window = window.clone();
-                        move || {
-                            if let Some(handle) = window.handle.borrow().as_ref()
-                                && let Err(error) = handle.close()
-                            {
-                                window
-                                    .state
-                                    .error
-                                    .set(format!("Could not close Rambler: {error}"));
-                            }
-                        }
-                    },
+                Expanded::new(text("Settings", 16.0, p.text, FontWeight::W600)).into(),
+                text(
+                    state.settings_status.get(),
+                    12.0,
+                    p.success,
+                    FontWeight::W500,
                 ),
+                quit,
             ])
-            .spacing(SPACE_MD)
+            .spacing(SPACE_SM)
             .cross_axis_alignment(CrossAxisAlignment::Center),
         );
 
-    let save_state = state.clone();
-    let vocabulary = state.vocabulary.clone();
-    let vocabulary_section = section(
-        icons.subject.widget(p, ACTION_ICON),
-        "Vocabulary",
-        "One canonical name or phrase per line. Changes apply to the next recording.",
-        vec![
-            TextArea::new(state.vocabulary.clone())
-                .size(Size::new(0.0, 96.0))
-                .style(TextFieldStyle {
-                    background: Some(p.soft),
-                    foreground: Some(p.text),
-                    placeholder_color: Some(p.muted),
-                    border: Some(Border::new(1.0, p.border)),
-                    border_focused: Some(Border::new(1.0, p.accent)),
-                    border_radius: Some(SPACE_MD),
-                    padding: Some(EdgeInsets::all(SPACE_MD)),
-                })
-                .placeholder("Fanisus\nRambler Desktop\nQwen3-ASR")
-                .into(),
-            action_line(
-                state.vocabulary_status.get(),
-                action_button(
-                    if state.motion.confirmed("Save vocabulary") {
-                        icons.check.widget(p, ACTION_ICON)
-                    } else {
-                        icons.save.on_accent(p, ACTION_ICON)
-                    },
-                    "Save vocabulary",
-                    p,
-                    true,
-                    true,
-                    &state.motion,
-                    move || {
-                        match rambler::models::save_vocabulary_source(&vocabulary.text()) {
-                            Ok(()) => {
-                                save_state.motion.confirm("Save vocabulary");
-                                save_state.vocabulary_status.set("Saved".into())
-                            }
-                            Err(error) => save_state.vocabulary_status.set(format!("{error:#}")),
-                        };
-                    },
-                ),
-                p,
-            ),
-        ],
-        p,
-    );
-
-    let model = state.model_status.get();
-    let download_action_state = state.download.state();
-    let downloading = matches!(download_action_state, ActionState::Loading);
-    let download_message = match &download_action_state {
-        ActionState::Idle => state.download_status.get(),
-        ActionState::Loading => "Downloading missing model files…".to_string(),
-        ActionState::Ready(message) => message.clone(),
-        ActionState::Error(error) => format!("{error:?}"),
-    };
-    let recheck_state = state.clone();
-    let download_state = state.clone();
-    let model_section = section(
-        icons.download.widget(p, ACTION_ICON),
-        "Local models",
-        "Downloads only the assets required by the model names compiled into Rambler.",
-        vec![
-            setting_row(
-                "Qwen3-ASR + S1-mini",
-                format!(
-                    "{} of {} required files",
-                    model.installed_files, model.total_files
-                ),
-                badge(
-                    if model.installed() {
-                        "Installed"
-                    } else {
-                        "Missing files"
-                    },
-                    model.installed(),
-                    p,
-                ),
-                p,
-            ),
-            action_line(
-                download_message,
-                Row::new([
-                    action_button(
-                        if state.motion.confirmed("Recheck") {
-                            icons.check.widget(p, ACTION_ICON)
-                        } else {
-                            icons.refresh.widget(p, ACTION_ICON)
-                        },
-                        "Recheck",
-                        p,
-                        false,
-                        !downloading,
-                        &state.motion,
-                        move || {
-                            match model_download::status() {
-                                Ok(status) => {
-                                    recheck_state.model_status.set(status);
-                                    recheck_state.motion.confirm("Recheck");
-                                    recheck_state.download_status.set("Checked".into());
-                                }
-                                Err(error) => {
-                                    recheck_state.download_status.set(format!("{error:#}"));
-                                }
-                            };
-                        },
-                    ),
-                    action_button(
-                        if downloading {
-                            icons.hourglass.on_accent(p, ACTION_ICON)
-                        } else {
-                            icons.download.on_accent(p, ACTION_ICON)
-                        },
-                        "Download missing",
-                        p,
-                        true,
-                        !downloading && !model.installed(),
-                        &state.motion,
-                        move || {
-                            if model.installed() {
-                                return;
-                            }
-                            let _ = download_state.download.dispatch(());
-                        },
-                    ),
-                ])
-                .spacing(SPACE_SM)
-                .main_axis_size(MainAxisSize::Min)
-                .into(),
-                p,
-            ),
-        ],
-        p,
-    );
-
     let current = state.preferences.get();
-    let always_state = state.clone();
-    let always_window = window.clone();
-    let appearance = section(
-        icons.palette.widget(p, ACTION_ICON),
-        "Appearance",
-        "Choose how Rambler looks and behaves above other windows.",
-        vec![
+    let shortcut_state = state.clone();
+    let paste_state = state.clone();
+    let dictation = card(
+        [
             setting_row(
-                "Theme",
-                "Follow the system or choose a palette",
-                Widget::from(
-                    Row::new([
-                        theme_button("System", ThemePreference::System, &state, p),
-                        theme_button("Light", ThemePreference::Light, &state, p),
-                        theme_button("Dark", ThemePreference::Dark, &state, p),
-                    ])
-                    .spacing(SPACE_XS)
-                    .main_axis_size(MainAxisSize::Min),
-                ),
+                "Ctrl shortcut",
+                "Tap Ctrl, then hold it and speak. Esc cancels.",
+                switch(current.shortcut_enabled, p)
+                    .on_changed(move |value| {
+                        let mut next = shortcut_state.preferences.get();
+                        next.shortcut_enabled = value;
+                        persist(&shortcut_state, next);
+                    })
+                    .into(),
                 p,
             ),
             setting_row(
-                "Always on top",
-                "Keep the compact toolbar above other windows",
-                Switch::new(current.always_on_top)
-                    .active_track_color(p.accent)
+                "Paste automatically",
+                "Put the text at your cursor, not only on the clipboard.",
+                switch(current.paste, p)
                     .on_changed(move |value| {
-                        if let Some(handle) = always_window.handle.borrow().as_ref()
-                            && let Err(error) = handle.set_window_level(window_level(value))
-                        {
-                            always_state
-                                .error
-                                .set(format!("Could not change window level: {error}"));
-                            return;
+                        let mut next = paste_state.preferences.get();
+                        next.paste = value;
+                        persist(&paste_state, next);
+                        if value && paste_state.delivers.get() {
+                            output::prepare();
                         }
-                        let mut next = always_state.preferences.get();
-                        next.always_on_top = value;
-                        persist(&always_state, next);
                     })
                     .into(),
                 p,
@@ -859,65 +799,151 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
         p,
     );
 
-    let shortcut_state = state.clone();
-    let shortcut = section(
-        icons.keyboard.widget(p, ACTION_ICON),
-        "Shortcut",
-        "Tap Ctrl once, then press Ctrl again and hold while speaking. Release to submit.",
-        vec![setting_row(
-            "Global Ctrl shortcut",
-            "Ctrl+C and other normal shortcuts still pass through",
-            Switch::new(current.shortcut_enabled)
-                .active_track_color(p.accent)
-                .on_changed(move |value| {
-                    let mut next = shortcut_state.preferences.get();
-                    next.shortcut_enabled = value;
-                    persist(&shortcut_state, next);
+    let save_state = state.clone();
+    let vocabulary = state.vocabulary.clone();
+    let vocabulary_error = state.vocabulary_status.get();
+    let vocabulary = card(
+        [
+            setting_row(
+                "Vocabulary",
+                if vocabulary_error.is_empty() {
+                    "Names and words to spell your way, one per line.".into()
+                } else {
+                    vocabulary_error
+                },
+                action_button(
+                    state
+                        .motion
+                        .confirmed("Save")
+                        .then(|| icons.check.widget(p, ACTION_ICON)),
+                    "Save",
+                    p,
+                    false,
+                    true,
+                    &state.motion,
+                    move || {
+                        match rambler::models::save_vocabulary_source(&vocabulary.text()) {
+                            Ok(()) => {
+                                save_state.motion.confirm("Save");
+                                save_state.vocabulary_status.set(String::new())
+                            }
+                            Err(error) => save_state.vocabulary_status.set(format!("{error:#}")),
+                        };
+                    },
+                ),
+                p,
+            ),
+            TextArea::new(state.vocabulary.clone())
+                .size(Size::new(0.0, 84.0))
+                .style(TextFieldStyle {
+                    background: Some(p.surface),
+                    foreground: Some(p.text),
+                    placeholder_color: Some(p.muted),
+                    border: Some(Border::new(1.0, p.border)),
+                    border_focused: Some(Border::new(1.0, p.accent)),
+                    border_radius: Some(SPACE_SM),
+                    padding: Some(EdgeInsets::all(SPACE_SM)),
                 })
+                .placeholder("Fanisus\nRambler Desktop\nQwen3-ASR")
                 .into(),
-            p,
-        )],
-        p,
-    );
-    let about = section(
-        icons.info.widget(p, ACTION_ICON),
-        "About",
-        "A private, CPU-only dictation pipeline with no hosted inference.",
-        vec![
-            about_row("Rambler", concat!("v", env!("CARGO_PKG_VERSION")), p),
-            about_row("Pipeline", "Audio → ASR → Cleaner → Output", p),
-            about_row("Models", "Qwen3-ASR + S1-mini by Superwhisper", p),
         ],
         p,
     );
-    let mut sections = vec![
-        vocabulary_section,
-        model_section,
-        appearance,
-        shortcut,
-        about,
-    ];
+
+    let always_state = state.clone();
+    let always_window = window.clone();
+    let theme = setting_row(
+        "Theme",
+        "",
+        Row::new([
+            theme_button("System", ThemePreference::System, &state, p),
+            theme_button("Light", ThemePreference::Light, &state, p),
+            theme_button("Dark", ThemePreference::Dark, &state, p),
+        ])
+        .spacing(SPACE_XS)
+        .main_axis_size(MainAxisSize::Min)
+        .into(),
+        p,
+    );
+    let always_on_top = setting_row(
+        "Always on top",
+        "Keep the indicator above other windows.",
+        switch(current.always_on_top, p)
+            .on_changed(move |value| {
+                if let Some(handle) = always_window.handle.borrow().as_ref()
+                    && let Err(error) = handle.set_window_level(window_level(value))
+                {
+                    always_state.fail(format!("Could not change window level: {error}"));
+                    return;
+                }
+                let mut next = always_state.preferences.get();
+                next.always_on_top = value;
+                persist(&always_state, next);
+            })
+            .into(),
+        p,
+    );
+    let startup_state = state.clone();
+    let startup = setting_row(
+        "Start with your computer",
+        "Be ready as soon as you sign in.",
+        switch(state.starts_with_computer.get(), p)
+            .on_changed(move |value| {
+                if let Err(error) = startup::set_starts_with_computer(value) {
+                    startup_state.fail(format!("{error:#}"));
+                }
+                startup_state
+                    .starts_with_computer
+                    .set(startup::starts_with_computer());
+            })
+            .into(),
+        p,
+    );
+    let appearance = card([theme, always_on_top, startup], p);
+
+    let installed = state.model_status.get().installed();
+    let models = models_card(&state, &icons, p);
+    // Setup comes first until it is done, then makes room for everyday settings.
+    let mut sections = if installed {
+        vec![dictation, vocabulary, appearance, models]
+    } else {
+        vec![models, dictation, vocabulary, appearance]
+    };
     if !state.error.get().is_empty() {
         sections.insert(0, text(state.error.get(), 12.0, p.danger, FontWeight::W500));
     }
-    if !state.settings_status.get().is_empty() {
-        sections.push(text(
-            state.settings_status.get(),
-            11.0,
-            p.success,
-            FontWeight::W500,
-        ));
-    }
+    sections.push(
+        Column::new([
+            text(
+                concat!(
+                    "Rambler ",
+                    env!("CARGO_PKG_VERSION"),
+                    " runs entirely on this computer."
+                ),
+                11.0,
+                p.muted,
+                FontWeight::W400,
+            ),
+            text(
+                "Qwen3-ASR and S1-mini by Superwhisper",
+                11.0,
+                p.muted,
+                FontWeight::W400,
+            ),
+        ])
+        .spacing(SPACE_XS)
+        .into(),
+    );
     let content = SingleChildScrollView::new(
         Column::new(sections)
-            .spacing(SPACE_LG)
+            .spacing(SPACE_SM)
             .cross_axis_alignment(CrossAxisAlignment::Stretch),
     )
     .padding(EdgeInsets {
-        left: SPACE_LG,
-        right: SPACE_LG,
+        left: SPACE_MD,
+        right: SPACE_MD,
         top: 0.0,
-        bottom: SPACE_LG,
+        bottom: SPACE_MD,
     });
 
     Container::new()
@@ -930,7 +956,7 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
                     BoxDecoration::new()
                         .color(p.surface)
                         .border(Border::new(1.0, p.border))
-                        .border_radius(BorderRadius::circular(24.0)),
+                        .border_radius(BorderRadius::circular(20.0)),
                 )
                 .clip_behavior(Clip::AntiAlias)
                 .child(Column::new([
@@ -939,6 +965,66 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
                 ])),
         )
         .into()
+}
+
+fn models_card(state: &State, icons: &Icons, p: Palette) -> Widget {
+    let model = state.model_status.get();
+    let installed = model.installed();
+    let download = state.download.get();
+    let downloading = matches!(download, Download::Running { .. });
+    let check_error = state.model_check.get();
+    let message = match &download {
+        Download::Running { .. } => download.progress(),
+        Download::Failed(error) => error.clone(),
+        Download::Idle if !check_error.is_empty() => check_error,
+        Download::Idle if installed => format!("Installed, {} files.", model.total_files),
+        Download::Idle => format!(
+            "{} of {} files installed. One {} download.",
+            model.installed_files,
+            model.total_files,
+            model_download::DOWNLOAD_SIZE
+        ),
+    };
+    let recheck_state = state.clone();
+    let recheck = action_button(
+        state
+            .motion
+            .confirmed("Recheck")
+            .then(|| icons.check.widget(p, ACTION_ICON)),
+        "Recheck",
+        p,
+        false,
+        !downloading,
+        &state.motion,
+        move || {
+            match model_download::status() {
+                Ok(status) => {
+                    recheck_state.model_status.set(status);
+                    recheck_state.motion.confirm("Recheck");
+                    recheck_state.model_check.set(String::new());
+                }
+                Err(error) => {
+                    recheck_state.model_check.set(format!("{error:#}"));
+                }
+            };
+        },
+    );
+    let mut body = vec![setting_row("Speech models", message, recheck, p)];
+    if downloading {
+        body.push(progress_bar(download.fraction().unwrap_or(0.0), p));
+    } else if !installed {
+        let download_state = state.clone();
+        body.push(action_button(
+            Some(icons.download.on_accent(p, ACTION_ICON)),
+            "Download missing",
+            p,
+            true,
+            true,
+            &state.motion,
+            move || start_download(&download_state),
+        ));
+    }
+    card(body, p)
 }
 
 fn round_button(
@@ -966,59 +1052,32 @@ fn round_button(
     motion.interactive(label, visual.into(), enabled, tap)
 }
 
-fn section(
-    icon: Widget,
-    title: &'static str,
-    description: &'static str,
-    body: Vec<Widget>,
-    p: Palette,
-) -> Widget {
+fn card(body: impl IntoIterator<Item = Widget>, p: Palette) -> Widget {
     Container::new()
-        .padding(EdgeInsets::all(SPACE_LG))
+        .padding(EdgeInsets::all(SPACE_MD))
         .decoration(
             BoxDecoration::new()
-                .color(p.raised)
-                .border(Border::new(1.0, p.border))
-                .border_radius(BorderRadius::circular(16.0)),
+                .color(p.soft)
+                .border_radius(BorderRadius::circular(SPACE_MD)),
         )
         .child(
-            Column::new([
-                Widget::from(
-                    Row::new([
-                        Widget::from(
-                            Container::new()
-                                .width(ACTION_HEIGHT)
-                                .height(ACTION_HEIGHT)
-                                .alignment(Alignment::CENTER)
-                                .decoration(
-                                    BoxDecoration::new()
-                                        .color(p.soft)
-                                        .border_radius(BorderRadius::circular(SPACE_MD)),
-                                )
-                                .child(icon),
-                        ),
-                        Widget::from(Expanded::new(
-                            Column::new([
-                                text(title, 14.0, p.text, FontWeight::W600),
-                                text(description, 11.0, p.muted, FontWeight::W400),
-                            ])
-                            .spacing(SPACE_XS)
-                            .cross_axis_alignment(CrossAxisAlignment::Start),
-                        )),
-                    ])
-                    .spacing(SPACE_MD)
-                    .cross_axis_alignment(CrossAxisAlignment::Center),
-                ),
-                Widget::from(
-                    Column::new(body)
-                        .spacing(SPACE_LG)
-                        .cross_axis_alignment(CrossAxisAlignment::Stretch),
-                ),
-            ])
-            .spacing(SPACE_LG)
-            .cross_axis_alignment(CrossAxisAlignment::Stretch),
+            Column::new(body.into_iter().collect::<Vec<_>>())
+                .spacing(SPACE_MD)
+                .cross_axis_alignment(CrossAxisAlignment::Stretch),
         )
         .into()
+}
+
+fn switch(on: bool, p: Palette) -> Switch {
+    let off = if p.dark {
+        rgb(0x5c, 0x5f, 0x5c)
+    } else {
+        rgb(0x8b, 0x8e, 0x8b)
+    };
+    Switch::new(on)
+        .active_track_color(p.accent)
+        .inactive_track_color(off)
+        .inactive_thumb_color(Color::WHITE)
 }
 
 fn setting_row(
@@ -1027,19 +1086,21 @@ fn setting_row(
     control: Widget,
     p: Palette,
 ) -> Widget {
+    let description = description.into();
+    let mut lines = vec![text(title, 13.0, p.text, FontWeight::W500)];
+    if !description.is_empty() {
+        lines.push(text(description, 11.5, p.muted, FontWeight::W400));
+    }
     Row::new([
         Expanded::new(
-            Column::new([
-                text(title, 12.0, p.text, FontWeight::W600),
-                text(description, 10.0, p.muted, FontWeight::W400),
-            ])
-            .spacing(SPACE_XS)
-            .cross_axis_alignment(CrossAxisAlignment::Start),
+            Column::new(lines)
+                .spacing(SPACE_XS)
+                .cross_axis_alignment(CrossAxisAlignment::Start),
         )
         .into(),
         control,
     ])
-    .spacing(SPACE_LG)
+    .spacing(SPACE_MD)
     .cross_axis_alignment(CrossAxisAlignment::Center)
     .into()
 }
@@ -1055,7 +1116,7 @@ fn theme_button(label: &'static str, theme: ThemePreference, state: &State, p: P
             .alignment(Alignment::CENTER)
             .decoration(
                 BoxDecoration::new()
-                    .color(if selected { p.accent_soft } else { p.soft })
+                    .color(if selected { p.accent_soft } else { p.strong })
                     .border_radius(BorderRadius::circular(SPACE_MD)),
             )
             .child(text(
@@ -1077,27 +1138,17 @@ fn theme_button(label: &'static str, theme: ThemePreference, state: &State, p: P
 fn persist(state: &State, next: Preferences) {
     state.shortcut.set_enabled(next.shortcut_enabled);
     match next.save() {
-        Ok(()) => state.settings_status.set("Saved".into()),
-        Err(error) => state
-            .settings_status
-            .set(format!("Could not save: {error:#}")),
+        Ok(()) => {
+            state.settings_status.set("Saved".into());
+            clear_later(state, state.settings_status.clone(), "Saved".into());
+        }
+        Err(error) => state.fail(format!("Could not save: {error:#}")),
     };
     state.preferences.set(next);
 }
 
-fn action_line(status: String, action: Widget, p: Palette) -> Widget {
-    Row::new([
-        Expanded::new(text(status, 11.0, p.muted, FontWeight::W400)).into(),
-        action,
-    ])
-    .spacing(SPACE_SM)
-    .cross_axis_alignment(CrossAxisAlignment::Center)
-    .main_axis_alignment(MainAxisAlignment::SpaceBetween)
-    .into()
-}
-
 fn action_button(
-    icon: Widget,
+    icon: Option<Widget>,
     label: &'static str,
     p: Palette,
     primary: bool,
@@ -1116,31 +1167,32 @@ fn action_button(
                 } else if primary {
                     p.accent
                 } else {
-                    p.soft
+                    p.strong
                 })
                 .border_radius(BorderRadius::circular(SPACE_MD)),
         )
         .alignment(Alignment::CENTER)
         .child(
-            Row::new([
-                icon,
-                text(
-                    label,
-                    11.0,
-                    if confirmed {
-                        p.success
-                    } else if primary {
-                        if p.dark {
-                            Palette::light().text
+            Row::new(
+                icon.into_iter()
+                    .chain([text(
+                        label,
+                        11.0,
+                        if confirmed {
+                            p.success
+                        } else if primary {
+                            if p.dark {
+                                Palette::light().text
+                            } else {
+                                Color::WHITE
+                            }
                         } else {
-                            Color::WHITE
-                        }
-                    } else {
-                        p.text
-                    },
-                    FontWeight::W600,
-                ),
-            ])
+                            p.text
+                        },
+                        FontWeight::W600,
+                    )])
+                    .collect::<Vec<_>>(),
+            )
             .spacing(SPACE_SM)
             .cross_axis_alignment(CrossAxisAlignment::Center)
             .main_axis_size(MainAxisSize::Min),
@@ -1158,33 +1210,6 @@ fn action_button(
     )
 }
 
-fn badge(label: &'static str, installed: bool, p: Palette) -> Widget {
-    Container::new()
-        .padding(EdgeInsets::symmetric(SPACE_SM, SPACE_XS))
-        .decoration(
-            BoxDecoration::new()
-                .color(if installed { p.accent_soft } else { p.strong })
-                .border_radius(BorderRadius::circular(12.0)),
-        )
-        .child(text(
-            label,
-            10.0,
-            if installed { p.success } else { p.muted },
-            FontWeight::W600,
-        ))
-        .into()
-}
-
-fn about_row(label: &'static str, value: &'static str, p: Palette) -> Widget {
-    Row::new([
-        Expanded::new(text(label, 11.0, p.muted, FontWeight::W400)).into(),
-        text(value, 11.0, p.text, FontWeight::W600),
-    ])
-    .spacing(SPACE_MD)
-    .cross_axis_alignment(CrossAxisAlignment::Center)
-    .into()
-}
-
 fn text(value: impl Into<String>, size: f32, color: Color, weight: FontWeight) -> Widget {
     Text::new(value)
         .style(
@@ -1198,36 +1223,178 @@ fn text(value: impl Into<String>, size: f32, color: Color, weight: FontWeight) -
 
 impl UiWindow {
     fn show(&self, view: View) {
+        if self.state.view.get() != view {
+            self.state.motion.page_enter();
+            self.state.hovered.set(false);
+            self.state.view.set(view);
+        }
+        if view == View::Pill {
+            let pill = Pill::of(&self.state);
+            self.state.room.follow(pill.size(), &self.state.motion);
+        }
+        self.fit();
+        match view {
+            View::Settings => {
+                overlay::remember_active_app();
+                if let Some(handle) = self.handle.borrow().as_ref() {
+                    let _ = handle.request_focus();
+                }
+            }
+            View::Pill => overlay::return_to_active_app(),
+        }
+    }
+
+    /// Makes the window as large as its content, growing up and to both sides
+    /// from the middle of its bottom edge.
+    fn fit(&self) {
+        let view = self.state.view.get();
         let size = match view {
-            View::Toolbar => TOOLBAR,
+            View::Pill => self.state.pill_window(),
             View::Settings => SETTINGS,
         };
+        keep_passive(&self.state);
         let limits = incular::platform::LogicalSizeLimits::new(Some(size), Some(size))
             .expect("fixed page sizes are valid");
         let handle = self.handle.borrow();
         let Some(handle) = handle.as_ref() else {
-            self.state
-                .error
-                .set("Rambler window is unavailable".to_string());
             return;
         };
-        match handle.set_logical_size_limits(limits) {
-            Ok(()) => {
-                if self.state.view.get() != view {
-                    self.state.motion.page_enter();
-                }
-                self.state.view.set(view);
+        let position = self.position(handle, size);
+        if let Err(error) = handle.set_logical_size_limits(limits) {
+            self.state
+                .fail(format!("Could not resize Rambler: {error}"));
+        }
+        // Wayland does not let apps choose their position.
+        if let Some(position) = position {
+            let _ = handle.set_outer_position(position);
+        }
+        self.state.placement.fitted.set(Some(size));
+    }
+
+    fn position(&self, handle: &WindowHandle, size: Size) -> Option<PhysicalScreenPosition> {
+        let placement = &self.state.placement;
+        if placement.dragged.replace(false) {
+            let observed = handle.observed_state();
+            if let (Some(position), Some(outer)) = (observed.outer_position, observed.outer_size) {
+                placement.anchor.set(Some(PhysicalScreenPosition::new(
+                    position.x + outer.width as i32 / 2,
+                    position.y + outer.height as i32,
+                )));
             }
-            Err(error) => {
-                self.state
-                    .error
-                    .set(format!("Could not resize Rambler: {error}"));
+        }
+        let display = handle
+            .current_display()
+            .or_else(|| handle.primary_display())?;
+        let area = display.physical_work_area.or(display.physical_bounds)?;
+        let pixels = |logical: f32| (f64::from(logical) * display.scale_factor).round() as i32;
+        let (width, height) = (pixels(size.width), pixels(size.height));
+        let (left, top) = (area.origin.x, area.origin.y);
+        let (right, bottom) = (left + area.size.width as i32, top + area.size.height as i32);
+        let anchor = placement
+            .anchor
+            .get()
+            .unwrap_or(PhysicalScreenPosition::new(
+                left + area.size.width as i32 / 2,
+                bottom - pixels(SCREEN_MARGIN - WINDOW_INSET),
+            ));
+        Some(PhysicalScreenPosition::new(
+            (anchor.x - width / 2).min(right - width).max(left),
+            (anchor.y - height).min(bottom - height).max(top),
+        ))
+    }
+
+    fn start_drag(&self) {
+        if let Some(handle) = self.handle.borrow().as_ref()
+            && handle.begin_move_drag().is_ok()
+        {
+            self.state.placement.dragged.set(true);
+        }
+    }
+
+    fn sender(&self, command: RecordingCommand) -> impl Fn() + 'static {
+        let window = self.clone();
+        move || {
+            window.state.motion.reset_copy();
+            if window.commands.send(command).is_err() {
+                window
+                    .state
+                    .fail("The recording controller stopped unexpectedly.".into());
             }
         }
     }
 }
 
-fn spawn_capture_if_requested(simulation: incular::testing::Simulation) {
+/// Stands in for a voice in screenshots, which record nothing.
+fn sample_voice() -> f32 {
+    let seconds = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0.0, |time| (time.as_millis() % 60_000) as f32 / 1_000.0);
+    (0.6 + 0.3 * (seconds * 9.0).sin() + 0.15 * (seconds * 23.0).sin()).clamp(0.0, 1.0)
+}
+
+/// Visual QA can photograph any state of the indicator without models or a microphone.
+fn show_requested_state(state: &State) {
+    if std::env::var_os("RAMBLER_CAPTURE").is_none() {
+        return;
+    }
+    // Only this process sees the theme; the saved preference stays as it is.
+    if let Ok(theme) = std::env::var("RAMBLER_CAPTURE_THEME") {
+        let mut preferences = state.preferences.get();
+        preferences.theme = if theme == "light" {
+            ThemePreference::Light
+        } else {
+            ThemePreference::Dark
+        };
+        state.preferences.set(preferences);
+    }
+    let Ok(requested) = std::env::var("RAMBLER_CAPTURE_STATE") else {
+        return;
+    };
+    let complete = model_download::ModelStatus {
+        installed_files: 9,
+        total_files: 9,
+    };
+    let missing = model_download::ModelStatus::default();
+    state.model_status.set(match requested.as_str() {
+        "setup" | "downloading" => missing,
+        _ => complete,
+    });
+    match requested.as_str() {
+        "menu" => {
+            state
+                .transcript
+                .set("Please send the revised project plan to the team before lunch.".into());
+            state.hovered.set(true);
+        }
+        "recording" | "handsfree" => {
+            state.hands_free.set(requested == "handsfree");
+            state.motion.voice.set(sample_voice);
+            state.phase.set(Phase::Recording);
+        }
+        "processing" => {
+            state.phase.set(Phase::Processing);
+        }
+        "notice" => {
+            state
+                .notice
+                .set(format!("Copied. Press {} to paste it.", output::PASTE_KEYS));
+        }
+        "error" => {
+            state
+                .error
+                .set("The model worker stopped unexpectedly.".into());
+        }
+        "downloading" => {
+            state.download.set(Download::Running {
+                done: 1_020_000_000,
+                total: 2_375_000_000,
+            });
+        }
+        _ => {}
+    }
+}
+
+fn spawn_capture_if_requested(simulation: incular::testing::Simulation, pill: Size) {
     let Ok(path) = std::env::var("RAMBLER_CAPTURE") else {
         return;
     };
@@ -1241,12 +1408,12 @@ fn spawn_capture_if_requested(simulation: incular::testing::Simulation) {
         .unwrap_or(0.0);
     std::thread::spawn(move || {
         let result = (|| -> anyhow::Result<()> {
-            let initial = simulation.capture()?;
+            capture_at_size(&simulation, pill)?;
             if let Some(directory) = &sequence {
                 std::fs::create_dir_all(directory)?;
-                let until = std::time::Instant::now() + std::time::Duration::from_millis(3600);
+                let until = Instant::now() + Duration::from_millis(3600);
                 let mut index = 0;
-                while std::time::Instant::now() < until {
+                while Instant::now() < until {
                     let frame = simulation.capture()?;
                     image::save_buffer(
                         std::path::Path::new(directory).join(format!("{index:03}.png")),
@@ -1256,30 +1423,38 @@ fn spawn_capture_if_requested(simulation: incular::testing::Simulation) {
                         image::ColorType::Rgba8,
                     )?;
                     index += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    std::thread::sleep(Duration::from_millis(40));
                 }
             }
-            let scale = initial.width() as f32 / TOOLBAR.width;
+            let open = || -> anyhow::Result<()> {
+                // Setup already offers settings. Otherwise point at the pill.
+                if pill == pill::IDLE {
+                    simulation.move_mouse_to(Offset::new(pill.width / 2.0, pill.height / 2.0))?;
+                    capture_at_size(&simulation, pill::MENU)?;
+                }
+                simulation.click("Settings")?;
+                capture_at_size(&simulation, SETTINGS)?;
+                Ok(())
+            };
             if roundtrip {
                 for _ in 0..5 {
-                    simulation.click("Settings")?;
-                    capture_at_size(&simulation, SETTINGS, scale)?;
+                    open()?;
                     simulation.click("Back")?;
-                    capture_at_size(&simulation, TOOLBAR, scale)?;
+                    capture_at_size(&simulation, pill)?;
                 }
             }
             let frame = if open_settings {
-                simulation.click("Settings")?;
-                capture_at_size(&simulation, SETTINGS, scale)?;
+                open()?;
                 if scroll != 0.0 {
                     simulation
                         .move_mouse_to(Offset::new(SETTINGS.width / 2.0, SETTINGS.height / 2.0))?;
                     simulation.scroll(Offset::new(0.0, scroll))?;
                 }
-                capture_at_size(&simulation, SETTINGS, scale)?
+                capture_at_size(&simulation, SETTINGS)?
             } else {
-                capture_at_size(&simulation, TOOLBAR, scale)?
+                capture_at_size(&simulation, pill)?
             };
+            let overflowing = shows_overflow(frame.pixels());
             image::save_buffer(
                 path,
                 frame.pixels(),
@@ -1287,6 +1462,7 @@ fn spawn_capture_if_requested(simulation: incular::testing::Simulation) {
                 frame.height(),
                 image::ColorType::Rgba8,
             )?;
+            anyhow::ensure!(!overflowing, "some content does not fit its container");
             Ok(())
         })();
         if let Err(error) = &result {
@@ -1298,29 +1474,38 @@ fn spawn_capture_if_requested(simulation: incular::testing::Simulation) {
     });
 }
 
+/// Debug builds of Incular mark content that does not fit with yellow stripes,
+/// a color Rambler does not use.
+fn shows_overflow(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[0] > 180 && pixel[1] > 180 && pixel[2] < 80)
+        .count()
+        > 4
+}
+
 fn capture_at_size(
     simulation: &incular::testing::Simulation,
     logical: Size,
-    scale: f32,
 ) -> anyhow::Result<incular::testing::Screenshot> {
     // Native resize completion is asynchronous. Inspect actual frames instead
     // of relying on a fixed number of redraws or a timing-dependent sleep.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    // The scale estimate comes from a small, rounded physical toolbar, and
-    // content sizing can round outward once more on fractional-scale desktops.
-    let tolerance = (3.0 * scale).max(4.0);
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut settled = false;
     loop {
         let frame = simulation.capture()?;
-        let matches = (frame.width() as f32 - logical.width * scale).abs() <= tolerance
-            && (frame.height() as f32 - logical.height * scale).abs() <= tolerance;
+        let scale = simulation.scale_factor()? as f32;
+        // Content sizing can round outward on fractional-scale desktops.
+        let matches = (frame.width() as f32 - logical.width * scale).abs() <= 3.0
+            && (frame.height() as f32 - logical.height * scale).abs() <= 3.0;
         if matches && settled {
             return Ok(frame);
         }
         settled = matches;
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             anyhow::bail!(
-                "window did not resize to {} × {} at scale {scale}; last capture was {} × {}",
+                "window did not resize to {} × {}; last capture was {} × {}",
                 logical.width,
                 logical.height,
                 frame.width(),

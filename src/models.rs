@@ -47,7 +47,8 @@ pub fn start_model_worker() -> Sender<InferenceJob> {
 }
 
 fn model_worker(receiver: Receiver<InferenceJob>) {
-    let mut pipeline = None;
+    // Load while the first recording is still being spoken.
+    let mut pipeline = ModelPipeline::load().ok();
     for job in receiver {
         // A missing/corrupt asset may be repaired from Settings. Retry loading
         // on the next recording instead of caching that failure until restart.

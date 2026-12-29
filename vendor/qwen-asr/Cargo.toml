@@ -1,0 +1,36 @@
+# Patched copy of qwen-asr 0.11.5. PATCHES.md lists every change.
+[package]
+name = "qwen-asr"
+version = "0.11.5"
+edition = "2021"
+license = "MIT"
+description = "CPU-only Qwen3-ASR speech recognition (pure Rust)"
+repository = "https://github.com/huanglizhuo/QwenASR"
+publish = false
+
+[lib]
+name = "qwen_asr"
+
+[dependencies]
+gemm = "0.19"
+memmap2 = "0.9"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+default = ["blas", "vdsp"]
+# Optimized matrix paths: Accelerate on Apple platforms, otherwise `gemm`.
+blas = []
+# Use the system OpenBLAS instead of `gemm` on Linux. No effect elsewhere.
+openblas = ["blas"]
+vdsp = []
+ios = []
+android = []
+macos-ffi = []
+int8-prefill = []
+int8-encoder = []
+
+[lints.cargo]
+# Linux builds that link OpenBLAS do not use `gemm`.
+unused_dependencies = "allow"

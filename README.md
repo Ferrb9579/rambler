@@ -1,223 +1,168 @@
-# Rambler
+<h1 align="center">Rambler</h1>
 
-Rambler is a small, entirely local voice-to-text desktop app written in Rust
-and Incular.
+<p align="center">
+  <strong>Talk instead of typing, in any app. Your voice never leaves your computer.</strong>
+</p>
 
-See [INSTALL.md](INSTALL.md) for Linux, macOS, and Windows prerequisites and
-installation commands.
+<p align="center">
+  <img alt="Windows, macOS, Linux" src="https://img.shields.io/badge/Windows%20%7C%20macOS%20%7C%20Linux-315fdb">
+  <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-315fdb">
+</p>
 
-```text
-microphone audio -> ASR model -> cleaner model -> UI/clipboard output
-```
+<p align="center">
+  <a href="#get-started">Get started</a> ·
+  <a href="#how-to-use-it">How to use it</a> ·
+  <a href="#settings">Settings</a> ·
+  <a href="#questions">Questions</a> ·
+  <a href="docs/DEVELOPMENT.md">For developers</a>
+</p>
 
-Audio capture, inference, cleanup, and clipboard integration run in one process.
-There is no hosted inference API, server, Python process, automatic model download,
-VAD, silence removal, or custom audio segmentation.
+<p align="center">
+  <img src="docs/images/demo.gif" width="800" alt="Tap Ctrl, hold it and speak, then let go: the sentence appears in the message being written.">
+</p>
 
-## Architecture
+<p align="center"><sub>An illustration made with real captures of the indicator. The wait is shortened; see <a href="#how-fast-is-it">how fast it is</a>.</sub></p>
 
-The model layer has three deliberately small pieces:
+Rambler is a tiny voice typing app. Tap Ctrl, hold it, and speak. When you let go,
+your words appear where your cursor is, with punctuation, capitals, and grammar
+already cleaned up.
 
-- `src/models/asr.rs` defines `SpeechRecognizer` and the Qwen3-ASR adapter.
-- `src/models/cleaner.rs` owns the S1-mini cleanup model.
-- `src/models.rs` connects them as `audio -> ASR -> cleaner -> output` and owns
-  the long-lived model worker.
+## Why Rambler
 
-Both models load lazily on the first recording in the background and are reused
-for every recording. The cleaner releases its attention cache after each request.
-The ASR receives the complete 16 kHz mono recording in one call. The cleaner
-receives only the raw transcript and optional canonical vocabulary.
+- **Private.** Speech recognition and cleanup run on your own computer. There is no
+  account, no API key, and no server that hears you.
+- **Works in the app you are in.** Mail, chat, documents, code: Rambler pastes at your
+  cursor and then puts your clipboard back the way it was.
+- **Stays out of the way.** A small indicator at the bottom of the screen is the whole
+  app. With the shortcut, you never leave what you are writing.
+- **Knows your words.** Add names and technical terms, and Rambler spells them your way.
+- **Works offline.** After one model download, you don't need an internet connection.
+- **No graphics card needed.** It runs on an ordinary processor.
 
-## Selecting an ASR model
+## Get started
 
-Change `ASR_MODEL_NAME` in `src/models/config.rs`, then rebuild. Model selection
-is intentionally compile-time only; there is no runtime picker or environment
-variable.
-
-Qwen3-ASR checkpoints use the existing adapter, so switching between compatible
-Qwen sizes only requires placing the checkpoint under `assets/models/<name>/`
-and changing that constant. ZipFormer XL and Parakeet are different model
-architectures and checkpoint formats, not interchangeable Qwen weight names.
-Trying either family requires adding one `SpeechRecognizer` implementation and
-one factory arm in `src/models/asr.rs`; the recorder, pipeline, cleaner, worker,
-UI, and E2E test do not need to change.
-
-The currently selected assets are:
-
-- `assets/models/qwen3-asr-0.6b/` for Qwen3-ASR-0.6B
-- `assets/models/s1-mini-q4_k_m.gguf` for cleanup
-- `assets/models/s1-mini-tokenizer.json` for the cleaner tokenizer
-
-## Vocabulary
-
-Add one canonical name, technical term, or phrase per non-comment line in
-`assets/models/personal_dictionary.tsv`:
-
-```text
-Fanisus
-Rambler Desktop
-Qwen3-ASR
-```
-
-Vocabulary is applied in both useful places:
-
-1. Qwen receives it as a canonical-spelling prompt.
-2. S1-mini receives it as a constrained cleanup control line, so a future ASR
-   backend without prompting can still correct likely spellings.
-
-The cleaner is instructed to use a term only when the transcript supports it,
-not to inject unrelated vocabulary into the output.
-
-## CPU performance
-
-Always use a native release build. Debug inference is not usable for this model.
-
-On Ubuntu/Debian, install the native desktop/ALSA dependencies and OpenBLAS:
+You need a microphone, about 3 GB of disk space, 8 GB of free memory, and
+[Rust](https://rustup.rs/) to build it. [INSTALL.md](INSTALL.md) lists what your system
+needs first.
 
 ```bash
-pkexec apt-get install build-essential pkg-config libasound2-dev libopenblas-dev \
-  libxkbcommon-dev libwayland-dev libvulkan-dev
-```
-
-Then run the app:
-
-```bash
+git clone https://github.com/Ferrb9579/rambler.git
+cd rambler
 cargo run --release
 ```
 
-The repository's Cargo configuration applies native x86-64 CPU tuning, so no
-shell variables or wrapper command are required.
+On the first start, click **Set up Rambler** on the indicator. It downloads the speech
+models once (2.4 GB). If the download is interrupted, it continues where it stopped.
 
-The default `qwen-blas` Cargo feature enables OpenBLAS on Linux (Accelerate on
-macOS). Rambler pins each OpenBLAS call to one internal thread because Qwen
-already distributes matrix work over its own pool; this avoids nested thread
-oversubscription. Qwen uses up to 16 workers, configured by the compile-time
-`ASR_CPU_THREADS` constant in `src/models/config.rs`.
+<details>
+<summary><strong>One more step on macOS and Linux</strong></summary>
 
-One release-mode run on this 16-core Ryzen laptop with the included 11-second
-JFK fixture measured:
+<br>
 
-| Build | Qwen ASR | S1 cleanup | Total |
-| --- | ---: | ---: | ---: |
-| Native, pure Rust, 8 workers | 78.82 s | 0.80 s | 79.62 s |
-| Native, OpenBLAS, 16 workers | 1.22 s | 0.82 s | 2.04 s |
+**macOS** asks for the microphone the first time you record. To let Rambler paste for
+you, also allow it under **System Settings → Privacy & Security → Accessibility**.
 
-That is about a 65x ASR latency reduction for this fixture. Treat it as a local
-before/after measurement, not a cross-machine benchmark.
-
-For a portable build without a BLAS dependency, disable default features and
-explicitly restore the desktop feature. This is substantially slower on x86:
-
-```bash
-cargo run --release --no-default-features --features desktop
-```
-
-The 573 MB `qwen-asr-int8.sidecar` speeds warm model loading and reduces
-duplicated memory, but qwen-asr 0.11's INT8 execution kernels are ARM-specific;
-it does not make Qwen inference INT8 on this x86-64 machine.
-
-## Run
-
-Click the microphone once to record and again to stop. For keyboard
-push-to-talk, tap either Ctrl key once, then press Ctrl again and keep holding
-while you speak. Releasing the second press stops and submits the recording. A
-single hold or plain double-tap does nothing, and normal shortcuts such as
-Ctrl+C pass through unchanged. After ASR and cleanup finish, the cleaned
-transcript is available from the Copy button.
-
-Buttons have a small hover lift and press response. A successful copy blurs and
-shrinks the icon, pops in a green check for 2.4 seconds, then restores the copy
-icon without moving the toolbar. Repeated copies restart the feedback; a new
-recording or transcript cancels it. Recording gently pulses, processing rotates
-the hourglass, page changes fade in, and successful vocabulary saves and model
-rechecks briefly show a green check. These effects respect the system's reduced
-motion preference, and activity animations stop when the app returns to Ready.
-
-Click the **Settings** icon to edit vocabulary, repair or
-download missing files for the compiled-in models, select a theme, enable or
-disable the global shortcut, change always-on-top behavior, and view build and
-model information. Preferences persist in `assets/settings.json`; vocabulary
-changes apply to the next recording without reloading the models.
-
-On Linux, the global Ctrl gesture reads keyboard events without grabbing or
-blocking them. Install its device-access rule once:
+**Linux** needs a rule that lets Rambler notice Ctrl and paste. Install it once:
 
 ```bash
 pkexec install -m 0644 packaging/72-rambler-keyboard.rules /etc/udev/rules.d/72-rambler-keyboard.rules
 pkexec udevadm control --reload-rules
-pkexec udevadm trigger --subsystem-match=input
+pkexec udevadm trigger --subsystem-match=input --subsystem-match=misc
 ```
 
-The rule is already installed on the development machine. No environment
-variables or elevated privileges are needed when running Rambler afterward.
+Without these permissions Rambler still works: use the microphone button, then paste
+the text yourself.
 
-Set `RAMBLER_PROFILE=1` when measuring model load, ASR, cleanup, and total
-latency. `RAMBLER_DEBUG_TRANSCRIPT=1` prints the raw ASR text. These flags do not
-select or alter the model pipeline.
+</details>
 
-## End-to-end audio check
+## How to use it
 
-On Linux, use the constrained runner for builds and tests. It places the entire
-command and its descendants in a systemd user cgroup with a **6 GiB soft limit,
-8 GiB hard limit, no swap, and a 20-minute timeout**. Cargo defaults to two build
-jobs; tests run serially so they cannot load multiple model pairs at once.
-The runner reports peak cgroup memory, including subprocesses and file cache,
-and fails if a systemd user session is unavailable rather than running uncapped.
+1. Click where you want the text.
+2. **Tap Ctrl, then press it again and hold.** Speak while the bars move.
+3. **Let go.** Your text appears at the cursor.
+
+| To do this | Do this |
+| --- | --- |
+| Dictate | Tap <kbd>Ctrl</kbd>, then hold it and speak |
+| Throw a recording away | Press <kbd>Esc</kbd> |
+| Record without holding a key | Point at the indicator and click the microphone |
+| Copy the last text again | Point at the indicator and click the copy button |
+| Open Settings | Point at the indicator and click the gear |
+| Move the indicator | Drag it |
+
+Shortcuts such as Ctrl+C keep working as usual. The indicator returns to the bottom
+center when Rambler restarts.
+
+<p align="center">
+  <img src="docs/images/states.png" width="880" alt="The indicator at rest, listening, writing, showing its three buttons, recording hands-free, and saying that the text was copied.">
+</p>
+
+## Settings
+
+<p align="center">
+  <img src="docs/images/settings.png" width="880" alt="The Settings page in the light and dark themes.">
+</p>
+
+- **Ctrl shortcut:** turn the shortcut off and use only the microphone button.
+- **Paste automatically:** turn it off to only copy the text.
+- **Vocabulary:** one name or term per line. It applies to your next recording.
+- **Theme:** light, dark, or the same as your system.
+- **Always on top:** keep the indicator above other windows.
+- **Start with your computer:** be ready as soon as you sign in. This is off until you
+  turn it on.
+- **Speech models:** check the models, or download what is missing.
+
+## Questions
+
+### Is it really private?
+
+Yes. The only thing Rambler uses the internet for is downloading the speech models from
+Hugging Face, when you ask it to. Your recordings and text are not sent anywhere.
+
+### How fast is it?
+
+An 11-second recording took about 4 seconds to become clean text on a Ryzen 9 8940HX
+laptop with Windows. A faster or slower processor changes that. The models load in the
+background while you speak for the first time.
+[More measurements](docs/DEVELOPMENT.md#cpu-performance)
+
+### Which languages does it understand?
+
+English, for now.
+
+### How long can I speak?
+
+A few minutes at a time. The cleanup step takes roughly 600 words at once and refuses
+anything longer, so split long dictations.
+
+### The shortcut does nothing in one of my windows
+
+On Windows, a program running as administrator hides key presses from Rambler and can't
+be pasted into. Use the microphone button there and paste the text yourself.
+
+### The indicator is in the wrong place on Linux
+
+On Wayland, the desktop decides where windows appear. Drag the indicator where you want
+it.
+
+### Where are my settings and models?
+
+In the `assets` folder when you run Rambler from its project folder. Otherwise in
+`%LOCALAPPDATA%\Rambler` on Windows, `~/Library/Application Support/Rambler` on macOS,
+and `~/.local/share/rambler` on Linux.
+
+More help is in [INSTALL.md](INSTALL.md#troubleshooting).
+
+## For developers
+
+Rambler is written in Rust with the [Incular](https://github.com/FabortLabs/incular)
+interface library. Speech recognition uses Qwen3-ASR 0.6B, and cleanup uses S1-mini by
+Superwhisper. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) explains the design, the
+measurements, and the tests.
 
 ```bash
-scripts/test-constrained.sh
-scripts/test-constrained.sh cargo clippy --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo clippy --all-targets --locked -- -D warnings
 ```
 
-The ignored Rust test decodes and resamples a WAV, submits it through the same
-worker/channel path as the record button, and requires non-empty cleaned output:
-
-```bash
-RAMBLER_E2E_WAV=/path/to/speech.wav \
-  RAMBLER_PROFILE=1 \
-  scripts/test-constrained.sh cargo test --release --locked \
-    --no-default-features --features qwen-blas --test e2e_audio \
-    speech_pipeline -- --ignored --nocapture
-```
-
-This runs both the single-recording check and a five-recording memory regression
-check. After two warmup requests, RSS may grow by at most 128 MiB; the cgroup
-enforces the absolute memory budget throughout model loading and inference.
-Each worker reply also has a five-minute timeout. The headless feature flags
-avoid compiling or loading Incular and GPU dependencies for model-only tests.
-
-Override the limits explicitly for another machine with
-`RAMBLER_TEST_MEMORY_HIGH`, `RAMBLER_TEST_MEMORY_MAX`, and
-`RAMBLER_TEST_TIMEOUT` (for example `4G`, `6G`, and `10m`). These limits apply
-only to the command launched by the runner. On other platforms, run Cargo
-directly with equivalent OS resource controls; the Linux runner is required
-for the hard limits above.
-
-To exercise five native toolbar/settings resize roundtrips and save a settings
-screenshot without loading the models:
-
-```bash
-RAMBLER_CAPTURE=/tmp/rambler-settings.png RAMBLER_CAPTURE_SETTINGS=1 \
-  RAMBLER_CAPTURE_ROUNDTRIP=1 RAMBLER_CAPTURE_EXIT=1 \
-  scripts/test-constrained.sh cargo run --locked
-```
-
-To capture the copy animation for visual QA, add `RAMBLER_CAPTURE_COPY=1` and
-`RAMBLER_CAPTURE_SEQUENCE=/tmp/rambler-copy-frames` to the capture command
-(omit `RAMBLER_CAPTURE_SETTINGS` and `RAMBLER_CAPTURE_ROUNDTRIP`). This previews
-the success animation without changing the clipboard or loading model weights.
-
-Additional ignored tests in `tests/e2e_audio.rs` cover vocabulary names and a
-larger fixture matrix when those WAV directories are available.
-
-## Project layout
-
-- `src/audio.rs` - microphone capture, mono conversion, and 16 kHz resampling
-- `src/models.rs` - worker and simple end-to-end model pipeline
-- `src/models/` - ASR adapter, cleaner, config, paths, and vocabulary
-- `src/main.rs` - Incular UI, native window controls, and worker hand-off
-- `src/preferences.rs` - persistent settings
-- `tests/ui/` - window lifecycle and settings navigation checks
-- `tests/e2e_audio.rs` - real worker-path audio tests
-- `scripts/test-constrained.sh` - Linux memory- and time-limited command runner
-- `assets/models/` - local model assets and vocabulary
+Found a bug or have an idea? [Open an issue](https://github.com/Ferrb9579/rambler/issues).

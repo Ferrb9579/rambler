@@ -3,6 +3,10 @@ name = "rambler"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = ["vendor/qwen-asr"]
+default-members = ["."]
+
 [[bin]]
 name = "rambler"
 path = "src/main.rs"
@@ -11,26 +15,32 @@ required-features = ["desktop"]
 [features]
 default = ["desktop", "qwen-blas"]
 desktop = ["dep:arboard", "dep:image", "dep:incular", "dep:reqwest", "dep:tokio", "incular/desktop"]
-qwen-blas = ["qwen-asr/blas"]
+# Links the system OpenBLAS on Linux. Other platforms ignore it.
+qwen-blas = ["qwen-asr/openblas"]
 
 [dependencies]
 anyhow = "1"
-arboard = { version = "3.6", optional = true }
+arboard = { version = "3.7", optional = true }
 candle = { package = "candle-core", version = "0.11" }
 candle-transformers = "0.11"
 cpal = "0.18"
-incular = { path = "../incular/crates/incular", optional = true, default-features = false, features = ["controls"] }
+incular = { version = "0.1.6", optional = true, default-features = false, features = ["controls"] }
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
-tokenizers = "0.23"
+tokenizers = "1"
 tokio = { version = "1", features = ["rt", "time"], optional = true }
-reqwest = { version = "0.12", optional = true, default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Keep upstream features explicit; `qwen-blas` enables its optimized CPU path.
-qwen-asr = { version = "0.11", default-features = false }
+# Patched copy that also builds on Windows. See vendor/qwen-asr/PATCHES.md.
+qwen-asr = { path = "vendor/qwen-asr", default-features = false, features = ["blas", "vdsp"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Incular's `desktop` feature only selects Vulkan here. Keep the OpenGL fallback.
+incular = { version = "0.1.6", optional = true, default-features = false, features = ["gl"] }
 evdev = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.dev]
 incremental = false
