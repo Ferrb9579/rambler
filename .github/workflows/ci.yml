@@ -76,7 +76,7 @@ jobs:
             run target/debug/rambler
           for theme in light dark; do
             export RAMBLER_CAPTURE_THEME=$theme
-            for state in setup downloading ready recording processing transcript error; do
+            for state in setup downloading ready menu recording handsfree processing notice error; do
               RAMBLER_CAPTURE=screenshots/$theme-$state.png RAMBLER_CAPTURE_STATE=$state \
                 run target/debug/rambler
             done

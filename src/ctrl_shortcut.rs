@@ -25,6 +25,8 @@ enum Input {
     CtrlPressed,
     CtrlReleased,
     OtherKeyPressed,
+    #[cfg(target_os = "linux")]
+    EscapePressed,
     Tick,
 }
 
@@ -41,6 +43,8 @@ struct Gesture {
 impl Gesture {
     fn update(&mut self, input: Input, now: Instant) -> Option<RecordingCommand> {
         match input {
+            #[cfg(target_os = "linux")]
+            Input::EscapePressed => Some(self.escape()),
             Input::CtrlPressed if !self.ctrl_down => {
                 self.ctrl_down = true;
                 self.hold_started = false;
@@ -100,6 +104,12 @@ impl Gesture {
 }
 
 impl Gesture {
+    /// Esc throws the recording away, however it was started.
+    fn escape(&mut self) -> RecordingCommand {
+        *self = Self::default();
+        RecordingCommand::Cancel
+    }
+
     /// Forgets the gesture, stopping a recording it had started.
     fn cancel(&mut self) -> Option<RecordingCommand> {
         let action = self.hold_started.then_some(RecordingCommand::StopHold);
@@ -150,9 +160,12 @@ mod linux {
                 let Ok(device) = Device::open(&path) else {
                     continue;
                 };
-                let has_ctrl = device.supported_keys().is_some_and(|keys| {
-                    keys.contains(KeyCode::KEY_LEFTCTRL) || keys.contains(KeyCode::KEY_RIGHTCTRL)
-                });
+                let is_own = device.name() == Some(crate::output::keyboard::DEVICE_NAME);
+                let has_ctrl = !is_own
+                    && device.supported_keys().is_some_and(|keys| {
+                        keys.contains(KeyCode::KEY_LEFTCTRL)
+                            || keys.contains(KeyCode::KEY_RIGHTCTRL)
+                    });
                 if !has_ctrl {
                     self.other_devices.insert(path);
                 } else if let Err(error) = device.set_nonblocking(true) {
@@ -189,6 +202,7 @@ mod linux {
         match (is_ctrl, value) {
             (true, 1) => Some(Input::CtrlPressed),
             (true, 0) => Some(Input::CtrlReleased),
+            (false, 1) if key == KeyCode::KEY_ESC => Some(Input::EscapePressed),
             (false, 1) => Some(Input::OtherKeyPressed),
             _ => None,
         }
@@ -245,6 +259,8 @@ mod polling {
         pub(super) ctrl: bool,
         /// A key other than Ctrl is part of a shortcut or was just pressed.
         pub(super) other: bool,
+        /// Esc was just pressed.
+        pub(super) escape: bool,
     }
 
     pub(super) fn listen(commands: mpsc::Sender<RecordingCommand>, control: ShortcutControl) {
@@ -268,6 +284,9 @@ mod polling {
         keys: Keys,
         now: Instant,
     ) -> Option<RecordingCommand> {
+        if keys.escape {
+            return Some(gesture.escape());
+        }
         if keys.ctrl != gesture.ctrl_down {
             let input = if keys.ctrl {
                 Input::CtrlPressed
@@ -290,8 +309,8 @@ mod polling {
     #[cfg(windows)]
     pub(super) mod keyboard {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RWIN,
-            VK_SHIFT,
+            GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RCONTROL,
+            VK_RWIN, VK_SHIFT,
         };
 
         use super::Keys;
@@ -301,6 +320,7 @@ mod polling {
 
         pub(in super::super) struct Keyboard {
             ctrl: bool,
+            escape: bool,
             down: [bool; 0xFF],
         }
 
@@ -308,6 +328,7 @@ mod polling {
             fn default() -> Self {
                 Self {
                     ctrl: false,
+                    escape: false,
                     down: [false; 0xFF],
                 }
             }
@@ -316,8 +337,13 @@ mod polling {
         impl Keyboard {
             pub(in super::super) fn read(&mut self) -> Keys {
                 let was_ctrl = std::mem::replace(&mut self.ctrl, is_down(VK_CONTROL));
+                let was_escape = std::mem::replace(&mut self.escape, is_down(VK_ESCAPE));
+                let escape = self.escape && !was_escape;
                 if !self.ctrl {
-                    return Keys::default();
+                    return Keys {
+                        escape,
+                        ..Keys::default()
+                    };
                 }
                 // AltGr reports Ctrl and Alt together, so held modifiers count.
                 let mut other = [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
@@ -333,7 +359,11 @@ mod polling {
                     let was_down = std::mem::replace(&mut self.down[usize::from(key)], down);
                     other |= was_ctrl && down && !was_down;
                 }
-                Keys { ctrl: true, other }
+                Keys {
+                    ctrl: true,
+                    other,
+                    escape,
+                }
             }
         }
 
@@ -349,6 +379,7 @@ mod polling {
 
         const HID_SYSTEM_STATE: i32 = 1;
         const KEY_DOWN: u32 = 10;
+        const ESCAPE: u16 = 53;
         const SHIFT: u64 = 0x2_0000;
         const CONTROL: u64 = 0x4_0000;
         const OPTION: u64 = 0x8_0000;
@@ -357,14 +388,16 @@ mod polling {
         #[link(name = "ApplicationServices", kind = "framework")]
         unsafe extern "C" {
             safe fn CGEventSourceFlagsState(state: i32) -> u64;
+            safe fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
             safe fn CGEventSourceCounterForEventType(state: i32, event_type: u32) -> u32;
         }
 
-        /// Reads only the modifier keys and how many keys were pressed, never
-        /// which ones, so macOS asks for no keyboard permission.
+        /// Reads only Esc, the modifier keys, and how many keys were pressed,
+        /// never which ones, so macOS asks for no keyboard permission.
         #[derive(Default)]
         pub(in super::super) struct Keyboard {
             ctrl: bool,
+            escape: bool,
             presses: u32,
         }
 
@@ -374,10 +407,13 @@ mod polling {
                 let presses = CGEventSourceCounterForEventType(HID_SYSTEM_STATE, KEY_DOWN);
                 let was_ctrl = std::mem::replace(&mut self.ctrl, flags & CONTROL != 0);
                 let pressed = std::mem::replace(&mut self.presses, presses) != presses;
+                let escape = CGEventSourceKeyState(HID_SYSTEM_STATE, ESCAPE);
+                let was_escape = std::mem::replace(&mut self.escape, escape);
                 Keys {
                     ctrl: self.ctrl,
                     other: self.ctrl
                         && (flags & (SHIFT | OPTION | COMMAND) != 0 || (was_ctrl && pressed)),
+                    escape: escape && !was_escape,
                 }
             }
         }
@@ -497,14 +533,16 @@ mod tests {
         const NONE: Keys = Keys {
             ctrl: false,
             other: false,
+            escape: false,
         };
-        const CTRL: Keys = Keys {
-            ctrl: true,
-            other: false,
-        };
+        const CTRL: Keys = Keys { ctrl: true, ..NONE };
         const CHORD: Keys = Keys {
-            ctrl: true,
             other: true,
+            ..CTRL
+        };
+        const ESCAPE: Keys = Keys {
+            escape: true,
+            ..CHORD
         };
 
         /// Feeds one snapshot every 10 ms and collects the commands.
@@ -524,10 +562,10 @@ mod tests {
         /// Drives the running listener with key events that go through Windows.
         #[cfg(windows)]
         #[test]
-        #[ignore = "presses Ctrl and F24 on the real desktop for about two seconds"]
+        #[ignore = "presses Ctrl, F24, and Esc on the real desktop for about three seconds"]
         fn real_key_presses_reach_the_listener() {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-                KEYEVENTF_KEYUP, VK_F24, VK_LCONTROL, keybd_event,
+                KEYEVENTF_KEYUP, VK_ESCAPE, VK_F24, VK_LCONTROL, keybd_event,
             };
             let key = |key: u16, down: bool, then_wait: u64| {
                 let flags = if down { 0 } else { KEYEVENTF_KEYUP };
@@ -559,6 +597,19 @@ mod tests {
                 [RecordingCommand::StartHold, RecordingCommand::StopHold]
             );
             assert_eq!(chord, []);
+
+            // Esc during a recording throws it away.
+            key(VK_LCONTROL, true, 60);
+            key(VK_LCONTROL, false, 100);
+            key(VK_LCONTROL, true, 500);
+            key(VK_ESCAPE, true, 40);
+            key(VK_ESCAPE, false, 300);
+            key(VK_LCONTROL, false, 200);
+            let cancelled: Vec<_> = received.try_iter().collect();
+            assert_eq!(
+                cancelled,
+                [RecordingCommand::StartHold, RecordingCommand::Cancel]
+            );
         }
 
         #[test]
@@ -566,6 +617,22 @@ mod tests {
             assert_eq!(
                 play(&[(NONE, 50), (CTRL, 60), (NONE, 100), (CTRL, 900), (NONE, 50)]),
                 [RecordingCommand::StartHold, RecordingCommand::StopHold]
+            );
+        }
+
+        #[test]
+        fn escape_cancels_instead_of_submitting() {
+            assert_eq!(
+                play(&[
+                    (CTRL, 60),
+                    (NONE, 100),
+                    (CTRL, 400),
+                    (ESCAPE, 10),
+                    (CHORD, 100),
+                    (CTRL, 400),
+                    (NONE, 50)
+                ]),
+                [RecordingCommand::StartHold, RecordingCommand::Cancel]
             );
         }
 

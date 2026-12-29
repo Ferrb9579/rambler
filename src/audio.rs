@@ -1,10 +1,28 @@
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 
 const TARGET_SAMPLE_RATE: u32 = 16_000;
+
+/// The loudness of the latest audio, as the bits of an `f32`.
+static LEVEL: AtomicU32 = AtomicU32::new(0);
+
+/// How loud the microphone is right now, from 0 to 1.
+pub fn level() -> f32 {
+    f32::from_bits(LEVEL.load(Ordering::Relaxed))
+}
+
+/// Speech is far quieter than full scale, so quiet sounds are lifted.
+fn loudness(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let power = samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32;
+    ((power.sqrt() - 0.002).max(0.0) * 8.0).sqrt().min(1.0)
+}
 
 struct RecordingSession {
     _stream: Stream,
@@ -72,6 +90,7 @@ pub fn stop_recording() -> Result<Vec<f32>, String> {
         sample_rate,
     } = session;
     drop(_stream);
+    LEVEL.store(0, Ordering::Relaxed);
     // Some drivers release the callback a moment after the stream is dropped.
     // Take the samples instead of requiring sole ownership, which would lose
     // the whole recording.
@@ -108,10 +127,12 @@ where
     f32: FromSample<T>,
 {
     if let Ok(mut output) = output.lock() {
+        let start = output.len();
         output.extend(input.chunks(channels).map(|frame| {
             let sum: f32 = frame.iter().map(|&sample| f32::from_sample_(sample)).sum();
             sum / channels as f32
         }));
+        LEVEL.store(loudness(&output[start..]).to_bits(), Ordering::Relaxed);
     }
 }
 

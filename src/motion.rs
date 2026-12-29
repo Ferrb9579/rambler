@@ -9,10 +9,14 @@ use incular::prelude::*;
 use incular::runtime::RuntimeSpawner;
 use incular::widgets::{
     HitTestBehavior,
-    internal::{BlurController, OpacityController, RotationController, ScaleController},
+    internal::{BlurController, OpacityController, ScaleController},
 };
 
 use crate::controller::Phase;
+
+/// How many bars the indicator shows.
+pub const BARS: usize = 9;
+const BAR_INTERVAL: Duration = Duration::from_millis(50);
 
 pub const COPY_HOLD: Duration = Duration::from_millis(2400);
 const SWAP: Duration = Duration::from_millis(85);
@@ -135,9 +139,8 @@ pub struct Motion {
     pub copy_icon: IconMotion,
     copy_tasks: Rc<RefCell<Vec<TaskHandle>>>,
     copy_generation: Rc<Cell<u64>>,
-    pub record_icon: IconMotion,
-    pub record_pulse: ScaleController,
-    pub processing_turn: RotationController,
+    /// The height of each bar, from 0 to 1.
+    pub levels: Signal<[f32; BARS]>,
     activity: Rc<Cell<Phase>>,
     activity_task: Rc<RefCell<Option<TaskHandle>>>,
     pub page_opacity: OpacityController,
@@ -157,9 +160,7 @@ impl Default for Motion {
             copy_icon: Default::default(),
             copy_tasks: Default::default(),
             copy_generation: Default::default(),
-            record_icon: Default::default(),
-            record_pulse: Default::default(),
-            processing_turn: Default::default(),
+            levels: Signal::new([0.0; BARS]),
             activity: Rc::new(Cell::new(Phase::Ready)),
             activity_task: Default::default(),
             page_opacity: Default::default(),
@@ -179,7 +180,7 @@ impl Motion {
                 if result.is_ok() {
                     *motion.spawner.borrow_mut() = Some(runtime.spawner());
                     motion.ready.set(true);
-                    motion.activity_cycle(false);
+                    motion.move_bars(0);
                 }
             });
         }
@@ -187,13 +188,6 @@ impl Motion {
             if let Some(task) = self.activity_task.borrow_mut().take() {
                 task.cancel();
             }
-            self.record_pulse.set_scale(1.0);
-            self.record_pulse
-                .animate_to(1.0, Duration::ZERO, Instant::now());
-            self.processing_turn.set_radians(0.0);
-            self.processing_turn
-                .animate_to(0.0, Duration::ZERO, Instant::now());
-            self.record_icon.enter(self.reduced.get());
             if self.reduced.get() {
                 self.copy_icon.reset();
                 self.page_opacity.set_opacity(1.0);
@@ -203,7 +197,10 @@ impl Motion {
                     button.update(true);
                 }
             }
-            self.activity_cycle(false);
+            // State must not change while the widgets are being built.
+            let motion = self.clone();
+            *self.activity_task.borrow_mut() =
+                self.after(Duration::ZERO, move || motion.move_bars(0));
         }
     }
 
@@ -397,26 +394,36 @@ impl Motion {
         self.confirmations.get().contains_key(label)
     }
 
-    fn activity_cycle(&self, reverse: bool) {
-        if self.reduced.get() || self.activity.get() == Phase::Ready {
-            return;
-        }
-        let duration = Duration::from_millis(650);
-        match self.activity.get() {
-            Phase::Recording => self.record_pulse.animate_to(
-                if reverse { 1.0 } else { 1.065 },
-                duration,
-                Instant::now(),
-            ),
-            Phase::Processing => {
-                self.processing_turn.set_radians(0.0);
-                self.processing_turn
-                    .animate_to(std::f32::consts::PI, duration, Instant::now());
-            }
+    /// While recording, the voice enters at the middle bar and travels outward.
+    /// While transcribing, a slow wave shows that Rambler is working.
+    fn move_bars(&self, step: u32) {
+        let middle = BARS / 2;
+        let next = match self.activity.get() {
             Phase::Ready => return,
-        }
-        let next = self.clone();
-        *self.activity_task.borrow_mut() =
-            self.after(duration, move || next.activity_cycle(!reverse));
+            Phase::Recording => {
+                let mut levels = if step == 0 {
+                    [0.0; BARS]
+                } else {
+                    self.levels.get_untracked()
+                };
+                for distance in (1..=middle).rev() {
+                    let level = levels[middle + distance - 1] * 0.88;
+                    levels[middle + distance] = level;
+                    levels[middle - distance] = level;
+                }
+                levels[middle] = rambler::audio::level();
+                levels
+            }
+            Phase::Processing if self.reduced.get() => [0.3; BARS],
+            Phase::Processing => std::array::from_fn(|bar| {
+                let angle = step as f32 * 0.35 - bar as f32 * 0.7;
+                0.12 + 0.18 * (1.0 + angle.sin())
+            }),
+        };
+        self.levels.set(next);
+        let motion = self.clone();
+        *self.activity_task.borrow_mut() = self.after(BAR_INTERVAL, move || {
+            motion.move_bars(step.wrapping_add(1).max(1));
+        });
     }
 }

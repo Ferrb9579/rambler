@@ -17,10 +17,16 @@ pub(crate) enum RecordingCommand {
     Toggle,
     StartHold,
     StopHold,
+    /// Throws the current recording away.
+    Cancel,
 }
 
 #[derive(Debug)]
 pub(crate) enum RecordingEvent {
+    /// Recording began. Hands-free recording goes on until it is stopped.
+    Started {
+        hands_free: bool,
+    },
     Phase(Phase),
     Transcript(String),
     Error(String),
@@ -70,20 +76,27 @@ fn run(commands: mpsc::Receiver<RecordingCommand>, events: mpsc::Sender<Recordin
     while let Ok(command) = commands.recv() {
         match command {
             RecordingCommand::Toggle => match mode {
-                None => start_recording(RecordingMode::Toggle, &mut mode, &events),
+                None => {
+                    start_recording(RecordingMode::Toggle, &mut model_worker, &mut mode, &events)
+                }
                 Some(_) => {
                     finish_recording(&mut model_worker, &mut mode, &events);
                     discard_commands_queued_during_inference(&commands);
                 }
             },
             RecordingCommand::StartHold if mode.is_none() => {
-                start_recording(RecordingMode::Hold, &mut mode, &events);
+                start_recording(RecordingMode::Hold, &mut model_worker, &mut mode, &events);
             }
             RecordingCommand::StopHold if mode == Some(RecordingMode::Hold) => {
                 finish_recording(&mut model_worker, &mut mode, &events);
                 discard_commands_queued_during_inference(&commands);
             }
-            RecordingCommand::StartHold | RecordingCommand::StopHold => {}
+            RecordingCommand::Cancel if mode.take().is_some() => {
+                let _ = audio::stop_recording();
+                send_event(&events, RecordingEvent::Phase(Phase::Ready));
+            }
+            RecordingCommand::StartHold | RecordingCommand::StopHold | RecordingCommand::Cancel => {
+            }
         }
     }
 }
@@ -94,6 +107,7 @@ fn discard_commands_queued_during_inference(commands: &mpsc::Receiver<RecordingC
 
 fn start_recording(
     recording_mode: RecordingMode,
+    model_worker: &mut Option<mpsc::Sender<InferenceJob>>,
     mode: &mut Option<RecordingMode>,
     events: &mpsc::Sender<RecordingEvent>,
 ) {
@@ -105,7 +119,14 @@ fn start_recording(
     match audio::start_recording() {
         Ok(()) => {
             *mode = Some(recording_mode);
-            send_event(events, RecordingEvent::Phase(Phase::Recording));
+            // Loads the models while the user is speaking.
+            model_worker.get_or_insert_with(start_model_worker);
+            send_event(
+                events,
+                RecordingEvent::Started {
+                    hands_free: recording_mode == RecordingMode::Toggle,
+                },
+            );
         }
         Err(message) => send_error(events, message),
     }
