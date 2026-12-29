@@ -28,7 +28,7 @@ assets/models/s1-mini-tokenizer.json
 
 Keep the entire `assets/models/qwen3-asr-0.6b/` directory; the tokenizer,
 configuration files in it are also required. Model selection is
-described in the main [README](README.md#selecting-an-asr-model).
+described in the [developer guide](docs/DEVELOPMENT.md#selecting-an-asr-model).
 
 ## Install Rust
 
@@ -191,6 +191,18 @@ Successful startup shows a small dark indicator at the bottom of the screen.
 Click into any text field, tap Ctrl, then hold it while you speak. When you let
 go, the text appears at your cursor.
 
+## Start with your computer
+
+Turn on **Settings → Start with your computer**. Rambler then starts when you sign in,
+from where it is now, so turn the switch on again if you move it. It adds one
+entry for your user account and removes it when you turn the switch off:
+
+- Windows: `Rambler` under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`
+- macOS: `~/Library/LaunchAgents/io.github.ferrb9579.rambler.plist`
+- Linux: `~/.config/autostart/rambler.desktop`
+
+Only one copy of Rambler runs at a time. Starting it again does nothing.
+
 ## Troubleshooting
 
 ### The desktop window cannot start
@@ -203,7 +215,7 @@ OpenGL driver is installed on Linux.
 Use `scripts/test-constrained.sh` on Linux. Adjust
 `RAMBLER_TEST_MEMORY_HIGH`, `RAMBLER_TEST_MEMORY_MAX`, and
 `RAMBLER_TEST_TIMEOUT` only when the machine has enough available memory.
-See the [audio and memory checks](README.md#end-to-end-audio-check) for model
+See the [audio and memory checks](docs/DEVELOPMENT.md#end-to-end-audio-check) for model
 tests that reuse one worker and report memory after each request.
 
 ### Linux reports that the Ctrl shortcut is unavailable
