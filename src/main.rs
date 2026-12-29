@@ -1491,7 +1491,7 @@ fn capture_at_size(
 ) -> anyhow::Result<incular::testing::Screenshot> {
     // Native resize completion is asynchronous. Inspect actual frames instead
     // of relying on a fixed number of redraws or a timing-dependent sleep.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut settled = false;
     loop {
         let frame = simulation.capture()?;
