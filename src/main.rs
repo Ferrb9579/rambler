@@ -1,3 +1,6 @@
+// Without this, Windows opens a console window next to the indicator.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod controller;
 mod ctrl_shortcut;
 mod model_download;
@@ -6,6 +9,7 @@ mod output;
 mod overlay;
 mod pill;
 mod preferences;
+mod startup;
 
 #[cfg(test)]
 #[path = "../tests/ui/mod.rs"]
@@ -44,7 +48,7 @@ const SCREEN_MARGIN: f32 = SPACE_SM;
 const ACTION_ICON: f32 = 20.0;
 const SETTINGS: Size = Size {
     width: 400.0,
-    height: 600.0,
+    height: 648.0,
 };
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -77,6 +81,7 @@ struct State {
     hovered: Signal<bool>,
     hover_change: Rc<Cell<u64>>,
     window_focused: Rc<Cell<bool>>,
+    starts_with_computer: Signal<bool>,
     placement: Placement,
 }
 
@@ -155,6 +160,7 @@ impl State {
             hovered: Signal::new(false),
             hover_change: Default::default(),
             window_focused: Default::default(),
+            starts_with_computer: Signal::new(startup::starts_with_computer()),
             placement: Placement::default(),
         }
     }
@@ -341,6 +347,11 @@ impl Icons {
 }
 
 fn main() {
+    startup::use_parent_terminal();
+    if std::env::var_os("RAMBLER_CAPTURE").is_none() && !startup::is_only_copy() {
+        eprintln!("Rambler is already running.");
+        return;
+    }
     let state = State::new();
     let icons = Icons::load();
     let controller = RecordingController::start();
@@ -735,8 +746,7 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
             setting_row(
                 "Ctrl shortcut",
                 "Tap Ctrl, then hold it and speak. Esc cancels.",
-                Switch::new(current.shortcut_enabled)
-                    .active_track_color(p.accent)
+                switch(current.shortcut_enabled, p)
                     .on_changed(move |value| {
                         let mut next = shortcut_state.preferences.get();
                         next.shortcut_enabled = value;
@@ -748,8 +758,7 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
             setting_row(
                 "Paste automatically",
                 "Put the text at your cursor, not only on the clipboard.",
-                Switch::new(current.paste)
-                    .active_track_color(p.accent)
+                switch(current.paste, p)
                     .on_changed(move |value| {
                         let mut next = paste_state.preferences.get();
                         next.paste = value;
@@ -818,43 +827,54 @@ fn settings(window: UiWindow, p: Palette) -> Widget {
 
     let always_state = state.clone();
     let always_window = window.clone();
-    let appearance = card(
-        [
-            setting_row(
-                "Theme",
-                "",
-                Row::new([
-                    theme_button("System", ThemePreference::System, &state, p),
-                    theme_button("Light", ThemePreference::Light, &state, p),
-                    theme_button("Dark", ThemePreference::Dark, &state, p),
-                ])
-                .spacing(SPACE_XS)
-                .main_axis_size(MainAxisSize::Min)
-                .into(),
-                p,
-            ),
-            setting_row(
-                "Always on top",
-                "Keep the indicator above other windows.",
-                Switch::new(current.always_on_top)
-                    .active_track_color(p.accent)
-                    .on_changed(move |value| {
-                        if let Some(handle) = always_window.handle.borrow().as_ref()
-                            && let Err(error) = handle.set_window_level(window_level(value))
-                        {
-                            always_state.fail(format!("Could not change window level: {error}"));
-                            return;
-                        }
-                        let mut next = always_state.preferences.get();
-                        next.always_on_top = value;
-                        persist(&always_state, next);
-                    })
-                    .into(),
-                p,
-            ),
-        ],
+    let theme = setting_row(
+        "Theme",
+        "",
+        Row::new([
+            theme_button("System", ThemePreference::System, &state, p),
+            theme_button("Light", ThemePreference::Light, &state, p),
+            theme_button("Dark", ThemePreference::Dark, &state, p),
+        ])
+        .spacing(SPACE_XS)
+        .main_axis_size(MainAxisSize::Min)
+        .into(),
         p,
     );
+    let always_on_top = setting_row(
+        "Always on top",
+        "Keep the indicator above other windows.",
+        switch(current.always_on_top, p)
+            .on_changed(move |value| {
+                if let Some(handle) = always_window.handle.borrow().as_ref()
+                    && let Err(error) = handle.set_window_level(window_level(value))
+                {
+                    always_state.fail(format!("Could not change window level: {error}"));
+                    return;
+                }
+                let mut next = always_state.preferences.get();
+                next.always_on_top = value;
+                persist(&always_state, next);
+            })
+            .into(),
+        p,
+    );
+    let startup_state = state.clone();
+    let startup = setting_row(
+        "Start with your computer",
+        "Be ready as soon as you sign in.",
+        switch(state.starts_with_computer.get(), p)
+            .on_changed(move |value| {
+                if let Err(error) = startup::set_starts_with_computer(value) {
+                    startup_state.fail(format!("{error:#}"));
+                }
+                startup_state
+                    .starts_with_computer
+                    .set(startup::starts_with_computer());
+            })
+            .into(),
+        p,
+    );
+    let appearance = card([theme, always_on_top, startup], p);
 
     let installed = state.model_status.get().installed();
     let models = models_card(&state, &icons, p);
@@ -1021,6 +1041,18 @@ fn card(body: impl IntoIterator<Item = Widget>, p: Palette) -> Widget {
                 .cross_axis_alignment(CrossAxisAlignment::Stretch),
         )
         .into()
+}
+
+fn switch(on: bool, p: Palette) -> Switch {
+    let off = if p.dark {
+        rgb(0x5c, 0x5f, 0x5c)
+    } else {
+        rgb(0x8b, 0x8e, 0x8b)
+    };
+    Switch::new(on)
+        .active_track_color(p.accent)
+        .inactive_track_color(off)
+        .inactive_thumb_color(Color::WHITE)
 }
 
 fn setting_row(
