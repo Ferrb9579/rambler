@@ -7,7 +7,7 @@ See [INSTALL.md](INSTALL.md) for Linux, macOS, and Windows prerequisites and
 installation commands.
 
 ```text
-microphone audio -> ASR model -> cleaner model -> UI/clipboard output
+microphone audio -> ASR model -> cleaner model -> the app you are typing in
 ```
 
 Audio capture, inference, cleanup, and clipboard integration run in one process.
@@ -23,8 +23,8 @@ The model layer has three deliberately small pieces:
 - `src/models.rs` connects them as `audio -> ASR -> cleaner -> output` and owns
   the long-lived model worker.
 
-Both models load lazily on the first recording in the background and are reused
-for every recording. The cleaner releases its attention cache after each request.
+Both models load in the background as soon as the first recording starts, and are
+reused for every recording. The cleaner releases its attention cache after each request.
 The ASR receives the complete 16 kHz mono recording in one call. The cleaner
 receives only the raw transcript and optional canonical vocabulary.
 
@@ -131,30 +131,28 @@ only on Unix. [PATCHES.md](vendor/qwen-asr/PATCHES.md) lists every change.
 
 ## Run
 
-The toolbar always says what Rambler is doing and what to do next. On the first
-start it offers the one-time model download (2.4 GB) and shows its progress. An
-interrupted download continues where it stopped.
+Rambler is a small dark indicator at the bottom of the screen. Tap either Ctrl
+key once, then press Ctrl again and keep holding while you speak. When you let
+go, the cleaned text is pasted where your cursor is, in any app. Esc throws the
+recording away. A single hold or plain double-tap does nothing, and normal
+shortcuts such as Ctrl+C pass through unchanged.
 
-Click the microphone once to record and again to stop. For keyboard
-push-to-talk, tap either Ctrl key once, then press Ctrl again and keep holding
-while you speak. Releasing the second press stops and submits the recording. A
-single hold or plain double-tap does nothing, and normal shortcuts such as
-Ctrl+C pass through unchanged. After ASR and cleanup finish, the cleaned
-transcript is available from the Copy button.
+The bars follow your voice while recording and move slowly while Rambler works.
+Pasting borrows the clipboard for a moment and then puts back what was there. If
+Rambler cannot paste, the text stays on the clipboard and the indicator says so.
 
-Buttons have a small hover lift and press response. A successful copy blurs and
-shrinks the icon, pops in a green check for 2.4 seconds, then restores the copy
-icon without moving the toolbar. Repeated copies restart the feedback; a new
-recording or transcript cancels it. Recording gently pulses, processing rotates
-the hourglass, page changes fade in, and successful vocabulary saves and model
-rechecks briefly show a green check. These effects respect the system's reduced
-motion preference, and activity animations stop when the app returns to Ready.
+Point at the indicator for three buttons: record hands-free, copy the last
+transcript again, and settings. Hands-free recording shows ✕ to cancel and ✓ to
+finish. Drag the indicator to move it. It returns to the bottom center when
+Rambler restarts.
 
-Click the **Settings** icon to edit vocabulary, repair or
-download missing files for the compiled-in models, select a theme, enable or
-disable the global shortcut, change always-on-top behavior, and view build and
-model information. Preferences persist in `assets/settings.json`; vocabulary
-changes apply to the next recording without reloading the models.
+On the first start the indicator offers the one-time model download (2.4 GB) and
+shows its progress. An interrupted download continues where it stopped.
+
+Settings holds the shortcut and paste switches, vocabulary, theme, always-on-top,
+the model check and download, and Quit. Preferences persist in
+`assets/settings.json`; vocabulary changes apply to the next recording without
+reloading the models. Animations respect the system's reduced motion preference.
 
 Outside a project directory, models and preferences live in
 `%LOCALAPPDATA%\Rambler` on Windows, `~/Library/Application Support/Rambler` on
@@ -162,16 +160,18 @@ macOS, and `~/.local/share/rambler` (or `$XDG_DATA_HOME/rambler`) on Linux.
 
 The Ctrl gesture works on Linux, macOS, and Windows, and needs no setup on
 Windows. On Linux, the global Ctrl gesture reads keyboard events without grabbing or
-blocking them. Install its device-access rule once:
+blocking them, and pastes through a virtual keyboard. Install the device-access
+rule for both once:
 
 ```bash
 pkexec install -m 0644 packaging/72-rambler-keyboard.rules /etc/udev/rules.d/72-rambler-keyboard.rules
 pkexec udevadm control --reload-rules
-pkexec udevadm trigger --subsystem-match=input
+pkexec udevadm trigger --subsystem-match=input --subsystem-match=misc
 ```
 
-The rule is already installed on the development machine. No environment
-variables or elevated privileges are needed when running Rambler afterward.
+Install it again if you have the version from before pasting was added. No
+environment variables or elevated privileges are needed when running Rambler
+afterward. On Wayland, the compositor decides where the indicator appears.
 
 Set `RAMBLER_PROFILE=1` when measuring model load, ASR, cleanup, and total
 latency. `RAMBLER_DEBUG_TRANSCRIPT=1` prints the raw ASR text. These flags do not
@@ -215,7 +215,7 @@ only to the command launched by the runner. On other platforms, run Cargo
 directly with equivalent OS resource controls; the Linux runner is required
 for the hard limits above.
 
-To exercise five native toolbar/settings resize roundtrips and save a settings
+To exercise five native indicator/settings resize roundtrips and save a settings
 screenshot without loading the models:
 
 ```bash
@@ -229,8 +229,9 @@ To capture the copy animation for visual QA, add `RAMBLER_CAPTURE_COPY=1` and
 (omit `RAMBLER_CAPTURE_SETTINGS` and `RAMBLER_CAPTURE_ROUNDTRIP`). This previews
 the success animation without changing the clipboard or loading model weights.
 
-`RAMBLER_CAPTURE_STATE` captures the toolbar in one state (`setup`,
-`downloading`, `ready`, `recording`, `processing`, `transcript`, or `error`), and
+`RAMBLER_CAPTURE_STATE` captures the indicator in one state (`setup`,
+`downloading`, `ready`, `menu`, `recording`, `handsfree`, `processing`, `notice`,
+or `error`), and
 `RAMBLER_CAPTURE_THEME` sets `light` or `dark`. A debug build exits with an error
 when content does not fit its container.
 
@@ -241,7 +242,7 @@ larger fixture matrix when those WAV directories are available.
 
 `.github/workflows/ci.yml` runs on Linux, Windows, and macOS. Every push to
 `master` and every pull request checks formatting and lints, runs the tests, and
-opens the real app to photograph every toolbar state. Pushes, weekly runs, and
+opens the real app to photograph every state of the indicator. Pushes, weekly runs, and
 manual runs also download the real models, transcribe a recording, and build
 release binaries. Screenshots and binaries are attached to each run.
 
@@ -252,7 +253,10 @@ release binaries. Screenshots and binaries are attached to each run.
 - `src/models/` - ASR adapter, cleaner, config, paths, and vocabulary
 - `src/ctrl_shortcut.rs` - global tap-then-hold Ctrl gesture
 - `src/model_download.rs` - resumable model downloads
-- `src/main.rs` - Incular UI, native window controls, and worker hand-off
+- `src/main.rs` - Settings page, native window controls, and worker hand-off
+- `src/pill.rs` - the indicator and its states
+- `src/output.rs` - pasting into the active app and restoring the clipboard
+- `src/overlay.rs` - keeps the indicator from taking focus on Windows
 - `src/preferences.rs` - persistent settings
 - `tests/ui/` - window lifecycle and settings navigation checks
 - `tests/e2e_audio.rs` - real worker-path audio tests

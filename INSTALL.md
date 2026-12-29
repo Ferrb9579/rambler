@@ -18,7 +18,7 @@ Rambler runs inference locally on the CPU. It does not require CUDA, ROCm,
 Python, Node.js, a server, or API keys.
 
 The following files must exist before transcription can run. On first start,
-click the download button on the toolbar to install them:
+click **Set up Rambler** on the indicator to install them:
 
 ```text
 assets/models/qwen3-asr-0.6b/model.safetensors
@@ -62,17 +62,19 @@ pkexec apt-get install build-essential curl pkg-config lld \
   libasound2-dev libopenblas-dev
 ```
 
-Install the one-time keyboard access rule used by the global Ctrl gestures:
+Install the one-time keyboard access rule used by the global Ctrl gestures and
+for pasting:
 
 ```bash
 pkexec install -m 0644 packaging/72-rambler-keyboard.rules \
   /etc/udev/rules.d/72-rambler-keyboard.rules
 pkexec udevadm control --reload-rules
-pkexec udevadm trigger --subsystem-match=input
+pkexec udevadm trigger --subsystem-match=input --subsystem-match=misc
 ```
 
 If Ctrl gestures are unavailable immediately afterward, log out and back in or
-reboot once. The microphone button does not depend on this rule.
+reboot once. Without the rule, record with the microphone button; the text is
+copied and you paste it yourself.
 
 Build and run from the repository root:
 
@@ -140,6 +142,10 @@ The Ctrl gesture only reads whether Ctrl is held. If it does not respond, allow
 Rambler (or the terminal that started it) under **System Settings → Privacy &
 Security → Input Monitoring**. The microphone button always works.
 
+Pasting needs permission to press Cmd+V. Allow Rambler (or the terminal that
+started it) under **System Settings → Privacy & Security → Accessibility**.
+Until then, the text is copied and you paste it yourself.
+
 ## Windows 10 and 11
 
 Install:
@@ -158,7 +164,8 @@ Allow microphone access when Windows asks. If it was denied, enable it under
 **Settings → Privacy & security → Microphone**.
 
 The Ctrl gesture needs no setup. Windows hides key presses from Rambler while a
-program running as administrator is in front; use the microphone button there.
+program running as administrator is in front, and Rambler cannot paste into it.
+Use the microphone button there and paste the text yourself.
 
 ## Verify the installation
 
@@ -180,9 +187,9 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo run --release
 ```
 
-Successful startup opens the small Rambler toolbar. Click the microphone,
-speak, click it again, and wait for the processing indicator to finish. The
-Copy button becomes enabled after a transcript is produced.
+Successful startup shows a small dark indicator at the bottom of the screen.
+Click into any text field, tap Ctrl, then hold it while you speak. When you let
+go, the text appears at your cursor.
 
 ## Troubleshooting
 
@@ -235,7 +242,7 @@ test -f assets/models/s1-mini-q4_k_m.gguf
 test -f assets/models/s1-mini-tokenizer.json
 ```
 
-Click the download button on the toolbar, or **Settings → Download missing**,
+Click **Set up Rambler** on the indicator, or **Settings → Download missing**,
 then record again. Downloads run only when explicitly requested, and continue
 where they stopped after an interruption.
 
