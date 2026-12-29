@@ -15,8 +15,12 @@ const MESSAGE: Size = window_size(280.0, 44.0);
 
 const MENU_BUTTON: f32 = 28.0;
 const MENU_ICON: f32 = 18.0;
-const ROUND_CONTROL: f32 = 20.0;
-const ROUND_ICON: f32 = 14.0;
+const CONTROL: f32 = 20.0;
+const CONTROL_ICON: f32 = 14.0;
+/// Softly rounded corners. A control follows the corner it sits in.
+const RADIUS: f32 = 10.0;
+const IDLE_RADIUS: f32 = 4.0;
+const CONTROL_RADIUS: f32 = 6.0;
 const BAR_WIDTH: f32 = 2.5;
 const BAR_HEIGHT: f32 = 16.0;
 
@@ -124,10 +128,10 @@ pub(crate) fn view(window: UiWindow, pill: Pill) -> Widget {
     let size = pill.size();
     let height = size.height - WINDOW_INSET * 2.0;
     let announcement = pill.announcement();
-    let border = if pill == Pill::Idle {
-        Color::rgba(255, 255, 255, 110)
+    let (border, radius) = if pill == Pill::Idle {
+        (Color::rgba(255, 255, 255, 110), IDLE_RADIUS)
     } else {
-        Color::rgba(255, 255, 255, 40)
+        (Color::rgba(255, 255, 255, 40), RADIUS)
     };
     let bar = Container::new()
         .width(size.width - WINDOW_INSET * 2.0)
@@ -137,7 +141,7 @@ pub(crate) fn view(window: UiWindow, pill: Pill) -> Widget {
             BoxDecoration::new()
                 .color(Color::rgba(0x16, 0x17, 0x16, 245))
                 .border(Border::new(BORDER, border))
-                .border_radius(BorderRadius::circular(height / 2.0)),
+                .border_radius(BorderRadius::circular(radius)),
         )
         .child(content(&window, pill, p));
 
@@ -180,23 +184,32 @@ fn content(window: &UiWindow, pill: Pill, p: Palette) -> Widget {
     let state = &window.state;
     let icons = &window.icons;
     match pill {
-        Pill::Idle => SizedBox::shrink().into(),
+        // A small blue line marks the indicator as Rambler's.
+        Pill::Idle => Container::new()
+            .width(14.0)
+            .height(2.0)
+            .decoration(
+                BoxDecoration::new()
+                    .color(p.accent)
+                    .border_radius(BorderRadius::circular(1.0)),
+            )
+            .into(),
         Pill::Menu => menu(window, p),
-        Pill::Listening { hands_free: false } | Pill::Working => bars(state),
+        Pill::Listening { hands_free: false } | Pill::Working => bars(state, p),
         Pill::Listening { hands_free: true } => row([
             control(
                 "Cancel",
                 state,
-                icons.close.widget(p, ROUND_ICON),
+                icons.close.widget(p, CONTROL_ICON),
                 Color::rgba(255, 255, 255, 60),
                 window.sender(RecordingCommand::Cancel),
             ),
-            bars(state),
+            bars(state, p),
             control(
                 "Finish",
                 state,
-                icons.done.on_accent(p, ROUND_ICON),
-                Color::WHITE,
+                icons.done.on_accent(p, CONTROL_ICON),
+                p.accent,
                 window.sender(RecordingCommand::Toggle),
             ),
         ]),
@@ -351,21 +364,21 @@ fn control(
     background: Color,
     tap: impl Fn() + 'static,
 ) -> Widget {
-    let circle = Container::new()
-        .width(ROUND_CONTROL)
-        .height(ROUND_CONTROL)
+    let button = Container::new()
+        .width(CONTROL)
+        .height(CONTROL)
         .alignment(Alignment::CENTER)
         .decoration(
             BoxDecoration::new()
                 .color(background)
-                .border_radius(BorderRadius::circular(ROUND_CONTROL / 2.0)),
+                .border_radius(BorderRadius::circular(CONTROL_RADIUS)),
         )
         .child(icon);
-    state.motion.interactive(label, circle.into(), true, tap)
+    state.motion.interactive(label, button.into(), true, tap)
 }
 
-/// White bars that follow the voice, or a gentle wave while transcribing.
-fn bars(state: &State) -> Widget {
+/// Blue bars that follow the voice, or a gentle wave while transcribing.
+fn bars(state: &State, p: Palette) -> Widget {
     let levels: [f32; BARS] = state.motion.levels.get();
     let bars = levels.map(|level| -> Widget {
         Container::new()
@@ -373,7 +386,7 @@ fn bars(state: &State) -> Widget {
             .height(BAR_WIDTH + (BAR_HEIGHT - BAR_WIDTH) * level.clamp(0.0, 1.0))
             .decoration(
                 BoxDecoration::new()
-                    .color(Color::WHITE)
+                    .color(p.accent)
                     .border_radius(BorderRadius::circular(BAR_WIDTH / 2.0)),
             )
             .into()
