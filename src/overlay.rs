@@ -46,6 +46,7 @@ pub(crate) fn set_passive(passive: bool, taskbar_button: bool, area: Option<(Siz
                 if next != current {
                     SetWindowLongPtrW(window, GWL_EXSTYLE, next as isize);
                 }
+                hide_frame(window);
                 limit_area(window, wanted.area);
                 if reappear {
                     ShowWindow(window, SW_SHOWNOACTIVATE);
@@ -73,6 +74,53 @@ pub(crate) fn set_passive(passive: bool, taskbar_button: bool, area: Option<(Siz
         EnumThreadWindows(GetCurrentThreadId(), Some(apply), &raw mut wanted as LPARAM);
     }
     wanted.found
+}
+
+/// The window has a title bar and border that are never drawn. But once part of
+/// a window is switched off, Windows draws them the old way whenever it moves,
+/// and they show through around the indicator. So the window goes without them,
+/// and Windows is kept from drawing them anyway.
+#[cfg(windows)]
+fn hide_frame(window: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongPtrW, SetWindowLongPtrW, WM_NCACTIVATE, WM_NCPAINT, WS_CAPTION,
+        WS_SYSMENU, WS_THICKFRAME,
+    };
+
+    /// Windows sends itself these to draw a themed title bar and border. They
+    /// are not in its documentation, but browsers discard them the same way.
+    const DRAW_CAPTION: u32 = 0xAE;
+    const DRAW_FRAME: u32 = 0xAF;
+
+    unsafe extern "system" fn discard_frame(
+        window: HWND,
+        message: u32,
+        first: WPARAM,
+        second: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        match message {
+            WM_NCPAINT | DRAW_CAPTION | DRAW_FRAME => 0,
+            // -1 asks for the usual handling without drawing.
+            // SAFETY: passes the message on to the window's own handler.
+            WM_NCACTIVATE => unsafe { DefSubclassProc(window, message, first, -1) },
+            // SAFETY: as above.
+            _ => unsafe { DefSubclassProc(window, message, first, second) },
+        }
+    }
+
+    // SAFETY: called on the window's thread. Setting it again changes nothing.
+    unsafe {
+        SetWindowSubclass(window, Some(discard_frame), 1, 0);
+        let current = GetWindowLongPtrW(window, GWL_STYLE) as u32;
+        let next = current & !(WS_CAPTION | WS_SYSMENU | WS_THICKFRAME);
+        if next != current {
+            SetWindowLongPtrW(window, GWL_STYLE, next as isize);
+        }
+    }
 }
 
 #[cfg(windows)]
