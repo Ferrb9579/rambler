@@ -275,7 +275,8 @@ mod polling {
             if let Some(action) = action {
                 let _ = commands.send(action);
             }
-            std::thread::sleep(POLL_INTERVAL);
+            keyboard.hold_escape(gesture.hold_started);
+            keyboard.wait();
         }
     }
 
@@ -308,12 +309,45 @@ mod polling {
 
     #[cfg(windows)]
     pub(super) mod keyboard {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RCONTROL,
             VK_RWIN, VK_SHIFT,
         };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_UP, MSG, MsgWaitForMultipleObjects,
+            PM_REMOVE, PeekMessageW, QS_ALLINPUT, SetWindowsHookExW, UnhookWindowsHookEx,
+            WH_KEYBOARD_LL,
+        };
 
         use super::Keys;
+        use crate::ctrl_shortcut::POLL_INTERVAL;
+
+        /// Esc was pressed while Rambler held it back.
+        static ESCAPE_PRESSED: AtomicBool = AtomicBool::new(false);
+        /// Esc is still down, and Windows does not know.
+        static ESCAPE_DOWN: AtomicBool = AtomicBool::new(false);
+
+        /// Holds back Esc and passes on every other key.
+        unsafe extern "system" fn hold_back(code: i32, event: WPARAM, key: LPARAM) -> LRESULT {
+            if code >= 0 {
+                // SAFETY: for these codes, Windows passes a live key event.
+                let key = unsafe { &*(key as *const KBDLLHOOKSTRUCT) };
+                if key.vkCode == u32::from(VK_ESCAPE) {
+                    let down = key.flags & LLKHF_UP == 0;
+                    let was_down = ESCAPE_DOWN.swap(down, Ordering::Relaxed);
+                    if down && !was_down {
+                        ESCAPE_PRESSED.store(true, Ordering::Relaxed);
+                    }
+                    return 1;
+                }
+            }
+            // SAFETY: passes the event on unchanged.
+            unsafe { CallNextHookEx(std::ptr::null_mut(), code, event, key) }
+        }
 
         /// The codes below this one are mouse buttons.
         const FIRST_KEY: u16 = 0x08;
@@ -322,6 +356,7 @@ mod polling {
             ctrl: bool,
             escape: bool,
             down: [bool; 0xFF],
+            hook: HHOOK,
         }
 
         impl Default for Keyboard {
@@ -330,15 +365,58 @@ mod polling {
                     ctrl: false,
                     escape: false,
                     down: [false; 0xFF],
+                    hook: std::ptr::null_mut(),
                 }
             }
         }
 
+        impl Drop for Keyboard {
+            fn drop(&mut self) {
+                ESCAPE_DOWN.store(false, Ordering::Relaxed);
+                self.hold_escape(false);
+            }
+        }
+
         impl Keyboard {
+            /// Ctrl+Esc opens the Start menu. While Ctrl is held to record, Esc
+            /// must reach only Rambler. Stops once Esc has been released.
+            pub(in super::super) fn hold_escape(&mut self, wanted: bool) {
+                if wanted && self.hook.is_null() {
+                    ESCAPE_DOWN.store(false, Ordering::Relaxed);
+                    // SAFETY: `hold_back` lives as long as the program, and this
+                    // thread handles its messages in `wait`.
+                    self.hook = unsafe {
+                        let module = GetModuleHandleW(std::ptr::null());
+                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(hold_back), module, 0)
+                    };
+                } else if !wanted && !self.hook.is_null() && !ESCAPE_DOWN.load(Ordering::Relaxed) {
+                    // SAFETY: the hook was set above and is removed once.
+                    unsafe { UnhookWindowsHookEx(self.hook) };
+                    self.hook = std::ptr::null_mut();
+                }
+            }
+
+            /// Waits for the next look at the keyboard.
+            pub(in super::super) fn wait(&self) {
+                if self.hook.is_null() {
+                    std::thread::sleep(POLL_INTERVAL);
+                    return;
+                }
+                // SAFETY: waits for this thread's messages, during which Windows
+                // calls `hold_back`, and removes them.
+                unsafe {
+                    let timeout = POLL_INTERVAL.as_millis() as u32;
+                    MsgWaitForMultipleObjects(0, std::ptr::null(), 0, timeout, QS_ALLINPUT);
+                    let mut message = MSG::default();
+                    while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {}
+                }
+            }
+
             pub(in super::super) fn read(&mut self) -> Keys {
                 let was_ctrl = std::mem::replace(&mut self.ctrl, is_down(VK_CONTROL));
                 let was_escape = std::mem::replace(&mut self.escape, is_down(VK_ESCAPE));
-                let escape = self.escape && !was_escape;
+                let escape =
+                    (self.escape && !was_escape) || ESCAPE_PRESSED.swap(false, Ordering::Relaxed);
                 if !self.ctrl {
                     return Keys {
                         escape,
@@ -402,6 +480,13 @@ mod polling {
         }
 
         impl Keyboard {
+            /// Ctrl+Esc means nothing to macOS.
+            pub(in super::super) fn hold_escape(&mut self, _wanted: bool) {}
+
+            pub(in super::super) fn wait(&self) {
+                std::thread::sleep(crate::ctrl_shortcut::POLL_INTERVAL);
+            }
+
             pub(in super::super) fn read(&mut self) -> Keys {
                 let flags = CGEventSourceFlagsState(HID_SYSTEM_STATE);
                 let presses = CGEventSourceCounterForEventType(HID_SYSTEM_STATE, KEY_DOWN);
@@ -567,6 +652,7 @@ mod tests {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
                 KEYEVENTF_KEYUP, VK_ESCAPE, VK_F24, VK_LCONTROL, keybd_event,
             };
+            use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
             let key = |key: u16, down: bool, then_wait: u64| {
                 let flags = if down { 0 } else { KEYEVENTF_KEYUP };
                 // SAFETY: only injects one key event.
@@ -598,13 +684,23 @@ mod tests {
             );
             assert_eq!(chord, []);
 
-            // Esc during a recording throws it away.
+            // Esc during a recording throws it away. Together with Ctrl it must
+            // not open the Start menu, not even while it repeats.
+            // SAFETY: only asks which window is active.
+            let active = || unsafe { GetForegroundWindow() } as usize;
+            let before = active();
             key(VK_LCONTROL, true, 60);
             key(VK_LCONTROL, false, 100);
             key(VK_LCONTROL, true, 500);
-            key(VK_ESCAPE, true, 40);
+            // A second press would close the menu again, so look after each one.
+            let mut after = Vec::new();
+            for _ in 0..3 {
+                key(VK_ESCAPE, true, 500);
+                after.push(active());
+            }
             key(VK_ESCAPE, false, 300);
             key(VK_LCONTROL, false, 200);
+            assert_eq!(after, [before; 3], "another window opened");
             let cancelled: Vec<_> = received.try_iter().collect();
             assert_eq!(
                 cancelled,
